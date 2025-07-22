@@ -1,0 +1,82 @@
+# Build directories
+build/
+bin/
+obj/
+out/
+cmake-build-*/
+
+# Log files
+logs/
+*.log
+*.csv
+
+# Analysis results
+analysis_results/
+
+# IDE and editor files
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Prerequisites
+*.d
+
+# Compiled Object files
+*.slo
+*.lo
+*.o
+*.obj
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+
+# Fortran module files
+*.mod
+*.smod
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+
+# Python virtual environment
+venv/
+env/
+.env/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Windows specific
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Linux specific
+.directory
+.Trash-*
+
+# macOS specific
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+\server\external\nvidia_video_codec_sdk
+external/nvidia_video_codec_sdk
+server/external/nvidia_video_codec_sdk
