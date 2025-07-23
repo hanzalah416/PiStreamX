@@ -510,6 +510,7 @@ public:
             std::cerr << "Failed to open NVENC encode session: " << nvStatus << std::endl;
             return false;
         }
+        std::cout << "NVENC encode session opened successfully. Encoder handle: " << encoder << std::endl;
         
         // 4. Set encoding parameters
         // Initialize params and config structures
@@ -517,26 +518,16 @@ public:
         encodeConfig.version = NV_ENC_CONFIG_VER;
         initializeParams.encodeConfig = &encodeConfig;
         
+        std::cout << "Structure versions - initializeParams: " << initializeParams.version 
+                  << ", encodeConfig: " << encodeConfig.version << std::endl;
+        
         // Set encoding dimensions
         initializeParams.encodeWidth = width;
         initializeParams.encodeHeight = height;
         initializeParams.darWidth = width;
         initializeParams.darHeight = height;
         
-        // Basic H.264 configuration without preset
-        initializeParams.encodeGUID = NV_ENC_CODEC_H264_GUID;
-        
-        // Set directly without using presets
-        encodeConfig.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID; // Basic profile for low latency
-        encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        encodeConfig.rcParams.averageBitRate = 5000000; // 5 Mbps
-        encodeConfig.rcParams.maxBitRate = 5000000;
-        encodeConfig.rcParams.vbvBufferSize = 5000000 / 60; // Single frame VBV buffer
-        encodeConfig.rcParams.vbvInitialDelay = 5000000 / 60;
-        encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
-        encodeConfig.frameIntervalP = 1; // No B-frames
-        
-        // Set frame rate and bitrate
+        // Set frame rate
         initializeParams.frameRateNum = 60;
         initializeParams.frameRateDen = 1;
         initializeParams.enablePTD = 1;
@@ -545,38 +536,196 @@ public:
         initializeParams.maxEncodeWidth = width;
         initializeParams.maxEncodeHeight = height;
         
-        // Skip preset configuration and use direct parameter settings
-        // This is the basic approach that should work on any NVIDIA GPU
-        std::cout << "Using basic NVENC configuration without presets" << std::endl;
+        // Basic H.264 configuration
+        initializeParams.encodeGUID = NV_ENC_CODEC_H264_GUID;
+        
+        std::cout << "Encode dimensions: " << width << "x" << height << std::endl;
+        std::cout << "Checking encoder handle before preset config: " << encoder << std::endl;
+        
+        // Use a preset to get basic configuration first
+        NV_ENC_PRESET_CONFIG presetConfig = {0};
+        presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
+        presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+        
+        std::cout << "Preset config versions - presetConfig: " << presetConfig.version 
+                  << ", presetCfg: " << presetConfig.presetCfg.version << std::endl;
+        
+        std::cout << "Calling nvEncGetEncodePresetConfig..." << std::endl;
+        
+        nvStatus = nvenc.nvEncGetEncodePresetConfig(encoder, 
+                                                   NV_ENC_CODEC_H264_GUID,
+                                                   NV_ENC_PRESET_P1_GUID,
+                                                   &presetConfig);
+        std::cout << "nvEncGetEncodePresetConfig returned status: " << nvStatus << std::endl;
+        
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to get preset config: " << nvStatus << std::endl;
+            
+            // Let's try to get supported presets first
+            std::cout << "Attempting to enumerate supported presets..." << std::endl;
+            uint32_t encodePresetCount = 0;
+            nvStatus = nvenc.nvEncGetEncodePresetCount(encoder, NV_ENC_CODEC_H264_GUID, &encodePresetCount);
+            std::cout << "Preset count query returned: " << nvStatus << ", count: " << encodePresetCount << std::endl;
+            
+            if (nvStatus == NV_ENC_SUCCESS && encodePresetCount > 0) {
+                std::vector<GUID> presetGUIDs(encodePresetCount);
+                uint32_t actualPresetCount = 0;
+                nvStatus = nvenc.nvEncGetEncodePresetGUIDs(encoder, NV_ENC_CODEC_H264_GUID, 
+                                                          presetGUIDs.data(), encodePresetCount, &actualPresetCount);
+                std::cout << "Got " << actualPresetCount << " supported presets:" << std::endl;
+                
+                // Log all available presets
+                for (uint32_t i = 0; i < actualPresetCount; i++) {
+                    GUID& guid = presetGUIDs[i];
+                    std::cout << "  Preset " << i << ": {" 
+                              << std::hex << std::uppercase
+                              << guid.Data1 << "-"
+                              << guid.Data2 << "-"
+                              << guid.Data3 << "-"
+                              << (int)guid.Data4[0] << (int)guid.Data4[1] << "-"
+                              << (int)guid.Data4[2] << (int)guid.Data4[3] 
+                              << (int)guid.Data4[4] << (int)guid.Data4[5]
+                              << (int)guid.Data4[6] << (int)guid.Data4[7]
+                              << std::dec << "}" << std::endl;
+                }
+                
+                // Try using Preset 10 (P1 - fastest/lowest latency)
+                if (actualPresetCount > 10) {
+                    std::cout << "Trying Preset 10 (P1 - fastest/lowest latency)..." << std::endl;
+                    
+                    // Reset the preset config structure completely
+                    memset(&presetConfig, 0, sizeof(presetConfig));
+                    presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
+                    presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+                    
+                    std::cout << "Reset preset config - version: " << presetConfig.version 
+                              << ", presetCfg version: " << presetConfig.presetCfg.version << std::endl;
+                    
+                    nvStatus = nvenc.nvEncGetEncodePresetConfig(encoder, 
+                                                               NV_ENC_CODEC_H264_GUID,
+                                                               presetGUIDs[10],
+                                                               &presetConfig);
+                    std::cout << "P1 preset config returned: " << nvStatus << std::endl;
+                    
+                    // If P1 still fails, try a few other presets
+                    if (nvStatus != NV_ENC_SUCCESS) {
+                        std::cout << "P1 failed, trying other presets..." << std::endl;
+                        for (int tryPreset = 0; tryPreset < std::min(5, (int)actualPresetCount); tryPreset++) {
+                            memset(&presetConfig, 0, sizeof(presetConfig));
+                            presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
+                            presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+                            
+                            nvStatus = nvenc.nvEncGetEncodePresetConfig(encoder, 
+                                                                       NV_ENC_CODEC_H264_GUID,
+                                                                       presetGUIDs[tryPreset],
+                                                                       &presetConfig);
+                            std::cout << "Preset " << tryPreset << " returned: " << nvStatus << std::endl;
+                            if (nvStatus == NV_ENC_SUCCESS) {
+                                std::cout << "Success with preset " << tryPreset << std::endl;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    // Fallback to first available preset
+                    std::cout << "Trying first available preset..." << std::endl;
+                    memset(&presetConfig, 0, sizeof(presetConfig));
+                    presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
+                    presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+                    
+                    nvStatus = nvenc.nvEncGetEncodePresetConfig(encoder, 
+                                                               NV_ENC_CODEC_H264_GUID,
+                                                               presetGUIDs[0],
+                                                               &presetConfig);
+                    std::cout << "First preset config returned: " << nvStatus << std::endl;
+                }
+            }
+            
+            if (nvStatus != NV_ENC_SUCCESS) {
+                std::cout << "All presets failed, trying manual configuration..." << std::endl;
+                // Skip preset entirely and manually configure
+                memset(&encodeConfig, 0, sizeof(encodeConfig));
+                encodeConfig.version = NV_ENC_CONFIG_VER;
+                
+                // Set basic H.264 configuration manually
+                encodeConfig.profileGUID = NV_ENC_H264_PROFILE_MAIN_GUID;
+                encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+                encodeConfig.rcParams.averageBitRate = 5000000;
+                encodeConfig.rcParams.maxBitRate = 5000000;
+                encodeConfig.rcParams.vbvBufferSize = 5000000 / 60;
+                encodeConfig.rcParams.vbvInitialDelay = 5000000 / 60;
+                encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
+                encodeConfig.frameIntervalP = 1;
+                
+                // H.264 specific settings
+                encodeConfig.encodeCodecConfig.h264Config.sliceMode = 0; // Default slice mode
+                encodeConfig.encodeCodecConfig.h264Config.sliceModeData = 0;
+                encodeConfig.encodeCodecConfig.h264Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+                
+                nvStatus = NV_ENC_SUCCESS; // Pretend preset worked
+                std::cout << "Manual configuration set up" << std::endl;
+            } else {
+                // Copy preset configuration
+                memcpy(&encodeConfig, &presetConfig.presetCfg, sizeof(encodeConfig));
+                std::cout << "Using preset configuration successfully" << std::endl;
+            }
+        } else {
+            // Copy preset configuration (original preset worked)
+            memcpy(&encodeConfig, &presetConfig.presetCfg, sizeof(encodeConfig));
+            std::cout << "Using original preset configuration" << std::endl;
+        }
         
         // Customize encoding parameters for ultra-low latency streaming
-        // Rate control: constant bitrate with small VBV buffer
+        std::cout << "Applying low-latency customizations..." << std::endl;
         encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         encodeConfig.rcParams.averageBitRate = 5000000; // 5 Mbps
         encodeConfig.rcParams.maxBitRate = 5000000;     // Same as average for CBR
         
-        // Very small VBV buffer for low latency (single frame)
-        int frameRateNum = 60;
-        int frameRateDen = 1;
-        encodeConfig.rcParams.vbvBufferSize = encodeConfig.rcParams.averageBitRate / (frameRateNum / frameRateDen);
+        // Very small VBV buffer for low latency
+        encodeConfig.rcParams.vbvBufferSize = 5000000 / 60; // Single frame buffer
         encodeConfig.rcParams.vbvInitialDelay = encodeConfig.rcParams.vbvBufferSize;
-        
-        // Enable multi-pass encoding if available
-        // Using quarter resolution for best performance/quality balance
-        encodeConfig.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
         
         // Set GOP structure for low latency
         encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH; // Use infinite GOP for streaming
         encodeConfig.frameIntervalP = 1; // No B-frames, only I and P frames
         
-        // Enable adaptive quantization for better quality per NVENC guide
-        encodeConfig.rcParams.enableAQ = 1;
-        encodeConfig.rcParams.aqStrength = 8; // Medium-high strength
+        // Configure H.264 specific settings
+        encodeConfig.encodeCodecConfig.h264Config.sliceMode = 3; // Slice per frame
+        encodeConfig.encodeCodecConfig.h264Config.sliceModeData = 1; // 1 slice per frame
+        encodeConfig.encodeCodecConfig.h264Config.separateColourPlaneFlag = 0;
+        encodeConfig.encodeCodecConfig.h264Config.disableDeblockingFilterIDC = 0;
+        encodeConfig.encodeCodecConfig.h264Config.spsId = 0;
+        encodeConfig.encodeCodecConfig.h264Config.ppsId = 0;
+        encodeConfig.encodeCodecConfig.h264Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
         
         // Initialize the encoder
+        std::cout << "About to initialize NVENC encoder..." << std::endl;
+        std::cout << "initializeParams version: " << initializeParams.version << std::endl;
+        std::cout << "encodeConfig version: " << encodeConfig.version << std::endl;
+        std::cout << "Encoder handle: " << encoder << std::endl;
+        std::cout << "Encode dimensions: " << initializeParams.encodeWidth << "x" << initializeParams.encodeHeight << std::endl;
+        
         nvStatus = nvenc.nvEncInitializeEncoder(encoder, &initializeParams);
+        std::cout << "nvEncInitializeEncoder returned status: " << nvStatus << std::endl;
+        
         if (nvStatus != NV_ENC_SUCCESS) {
             std::cerr << "Failed to initialize encoder: " << nvStatus << std::endl;
+            
+            // Print detailed error information
+            switch (nvStatus) {
+                case 1: std::cerr << "Error: NV_ENC_ERR_NO_ENCODE_DEVICE" << std::endl; break;
+                case 2: std::cerr << "Error: NV_ENC_ERR_UNSUPPORTED_PARAM" << std::endl; break;
+                case 3: std::cerr << "Error: NV_ENC_ERR_LOCK_BUSY" << std::endl; break;
+                case 4: std::cerr << "Error: NV_ENC_ERR_INVALID_PTR" << std::endl; break;
+                case 5: std::cerr << "Error: NV_ENC_ERR_INVALID_EVENT" << std::endl; break;
+                case 6: std::cerr << "Error: NV_ENC_ERR_INVALID_PARAM" << std::endl; break;
+                case 7: std::cerr << "Error: NV_ENC_ERR_INVALID_CALL" << std::endl; break;
+                case 8: std::cerr << "Error: NV_ENC_ERR_OUT_OF_MEMORY" << std::endl; break;
+                case 9: std::cerr << "Error: NV_ENC_ERR_ENCODER_NOT_INITIALIZED" << std::endl; break;
+                case 10: std::cerr << "Error: NV_ENC_ERR_UNSUPPORTED_DEVICE" << std::endl; break;
+                default: std::cerr << "Error: Unknown NVENC error code: " << nvStatus << std::endl; break;
+            }
+            
             return false;
         }
         
@@ -590,7 +739,7 @@ public:
         createInputBuffer.width = width;
         createInputBuffer.height = height;
         createInputBuffer.memoryHeap = NV_ENC_MEMORY_HEAP_SYSMEM_CACHED;
-        createInputBuffer.bufferFmt = NV_ENC_BUFFER_FORMAT_ABGR;
+        createInputBuffer.bufferFmt = NV_ENC_BUFFER_FORMAT_ARGB; // Changed from ABGR to ARGB for BGRA input
         
         // Create 2 sets of buffers for double buffering
         for (int i = 0; i < 2; i++) {
@@ -661,7 +810,7 @@ public:
         NV_ENC_PIC_PARAMS picParams = {0};
         picParams.version = NV_ENC_PIC_PARAMS_VER;
         picParams.inputBuffer = inputBuffer;
-        picParams.bufferFmt = NV_ENC_BUFFER_FORMAT_ABGR;
+        picParams.bufferFmt = NV_ENC_BUFFER_FORMAT_ARGB; // Match the input buffer format
         picParams.inputWidth = width;
         picParams.inputHeight = height;
         picParams.outputBitstream = outputBuffer;
