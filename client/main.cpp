@@ -5,16 +5,43 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
+
+// CUDA includes
 #include <cuda.h>
+#include <cuda_runtime.h>
+#include <cuda_d3d11_interop.h>
 #include <nvcuvid.h>
+#define CUDA_FORCE_NO_DEPRECATION
+#include <cudaD3D11.h>
+
 #include <vector>
 #include <iostream>
 #include <string.h>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "cuda.lib")
+#pragma comment(lib, "cudart.lib")
 #pragma comment(lib, "nvcuvid.lib")
+#pragma comment(lib, "cudart_static.lib")
+
+// Use CUDA driver API functions instead of runtime API for D3D11 interop
+#define CUDA_DRIVER_API
+
+// Forward declarations for CUDA Driver API functions
+extern "C" {
+    CUresult CUDAAPI cuD3D11GetDevice(CUdevice* device, IDXGIAdapter* adapter);
+    CUresult CUDAAPI cuGraphicsD3D11RegisterResource(CUgraphicsResource* pCudaResource, ID3D11Resource* pD3DResource, unsigned int Flags);
+    CUresult CUDAAPI cuGraphicsMapResources(unsigned int count, CUgraphicsResource* resources, CUstream hStream);
+    CUresult CUDAAPI cuGraphicsSubResourceGetMappedArray(CUarray* pArray, CUgraphicsResource resource, unsigned int arrayIndex, unsigned int mipLevel);
+    CUresult CUDAAPI cuGraphicsUnmapResources(unsigned int count, CUgraphicsResource* resources, CUstream hStream);
+    CUresult CUDAAPI cuMemcpy2D(const CUDA_MEMCPY2D* pCopy);
+}
 
 #define SERVER_PORT 8888
 #define SERVER_IP "127.0.0.1"
@@ -44,60 +71,294 @@ constexpr size_t MAX_PACKET_HEADER_SIZE = sizeof(PacketHeader);
 constexpr size_t MAX_FRAME_INFO_SIZE = sizeof(FrameInfo);
 constexpr size_t MAX_PACKET_PAYLOAD_SIZE = MAX_PACKET_SIZE - MAX_PACKET_HEADER_SIZE;
 
+// Vertex shader code
+const char* g_vertexShaderCode = R"(
+struct VS_INPUT {
+    float3 pos : POSITION;
+    float2 tex : TEXCOORD;
+};
+
+struct VS_OUTPUT {
+    float4 pos : SV_POSITION;
+    float2 tex : TEXCOORD;
+};
+
+VS_OUTPUT main(VS_INPUT input) {
+    VS_OUTPUT output;
+    output.pos = float4(input.pos, 1.0f);
+    output.tex = input.tex;
+    return output;
+}
+)";
+
+// YUV to RGB conversion shader
+const char* g_pixelShaderCode = R"(
+Texture2D<float4> yuvTexture : register(t0);
+SamplerState texSampler : register(s0);
+
+float4 main(float4 pos : SV_POSITION, float2 tex : TEXCOORD) : SV_Target
+{
+    float3 yuv = yuvTexture.Sample(texSampler, tex).rgb;
+    float y = yuv.r;
+    float u = yuv.g - 0.5f;
+    float v = yuv.b - 0.5f;
+    
+    float r = y + 1.403f * v;
+    float g = y - 0.344f * u - 0.714f * v;
+    float b = y + 1.770f * u;
+    
+    return float4(r, g, b, 1.0f);
+}
+)";
+
 ID3D11Device* g_pd3dDevice = nullptr;
 ID3D11DeviceContext* g_pImmediateContext = nullptr;
 IDXGISwapChain* g_pSwapChain = nullptr;
 ID3D11RenderTargetView* g_pRenderTargetView = nullptr;
+ID3D11PixelShader* g_pPixelShader = nullptr;
+ID3D11SamplerState* g_pSamplerState = nullptr;
+ID3D11Buffer* g_pVertexBuffer = nullptr;
+ID3D11InputLayout* g_pInputLayout = nullptr;
+ID3D11VertexShader* g_pVertexShader = nullptr;
 
+// Vertex structure
+struct Vertex {
+    float x, y, z;    // Position
+    float u, v;       // Texture coordinates
+};
+
+// Full-screen quad vertices
+const Vertex g_QuadVertices[] = {
+    { -1.0f,  1.0f, 0.0f, 0.0f, 0.0f },
+    {  1.0f,  1.0f, 0.0f, 1.0f, 0.0f },
+    { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f },
+    {  1.0f, -1.0f, 0.0f, 1.0f, 1.0f }
+};
+
+// Forward declare the Window/D3D functions
 HWND InitWindow(HINSTANCE hInstance);
 bool InitD3D(HWND hWnd);
 void CleanupD3D();
-void RenderFrame();
 
 // Basic NVDEC implementation
 class NvDecoder {
+private:
+    ID3D11Texture2D* displayTexture = nullptr;
+    ID3D11ShaderResourceView* textureSRV = nullptr;
+    CUgraphicsResource cuDisplayResource = nullptr;
+    bool frameReady = false;
+
+public:
+    // Public accessors
+    ID3D11Texture2D* getDisplayTexture() const { return displayTexture; }
+    bool isFrameReady() const { return frameReady; }
+    void setFrameReady(bool ready) { frameReady = ready; }
+    
 public:
     CUcontext cuContext;
     CUvideoctxlock cuCtxLock;
     CUvideoparser cuParser;
     CUvideodecoder cuDecoder;
+    int width = 0;
+    int height = 0;
 
-    NvDecoder() {}
+    NvDecoder() : frameReady(false), cuContext(nullptr), cuCtxLock(nullptr), 
+                 cuParser(nullptr), cuDecoder(nullptr) {}
+    
+    ~NvDecoder() {
+        if (cuDecoder) {
+            cuvidDestroyDecoder(cuDecoder);
+        }
+        if (cuParser) {
+            cuvidDestroyVideoParser(cuParser);
+        }
+        if (cuCtxLock) {
+            cuvidCtxLockDestroy(cuCtxLock);
+        }
+        if (cuContext) {
+            cuCtxDestroy(cuContext);
+        }
+        if (displayTexture) {
+            displayTexture->Release();
+        }
+        if (textureSRV) {
+            textureSRV->Release();
+        }
+        if (cuDisplayResource) {
+            cuGraphicsUnregisterResource(cuDisplayResource);
+        }
+    }
 
     void Init() {
-        cuInit(0);
-        CUdevice cuDevice;
-        cuDeviceGet(&cuDevice, 0);
-        cuCtxCreate(&cuContext, CU_CTX_SCHED_AUTO, cuDevice);
-        cuvidCtxLockCreate(&cuCtxLock, cuContext);
+        // Initialize CUDA
+        CUresult result = cuInit(0);
+        if (result != CUDA_SUCCESS) {
+            const char* errorStr;
+            cuGetErrorString(result, &errorStr);
+            std::cerr << "cuInit failed: " << errorStr << std::endl;
+            return;
+        }
 
+        // Get CUDA device
+        CUdevice cuDevice;
+        result = cuDeviceGet(&cuDevice, 0);
+        if (result != CUDA_SUCCESS) {
+            const char* errorStr;
+            cuGetErrorString(result, &errorStr);
+            std::cerr << "Failed to get CUDA device: " << errorStr << std::endl;
+            return;
+        }
+
+        // Print device name
+        char name[100];
+        cuDeviceGetName(name, sizeof(name), cuDevice);
+        std::cout << "Using CUDA Device: " << name << std::endl;
+
+        // Create CUDA context
+        result = cuCtxCreate(&cuContext, CU_CTX_SCHED_AUTO, cuDevice);
+        if (result != CUDA_SUCCESS) {
+            const char* errorStr;
+            cuGetErrorString(result, &errorStr);
+            std::cerr << "Failed to create CUDA context: " << errorStr << std::endl;
+            return;
+        }
+
+        // Make sure this is the current context
+        result = cuCtxSetCurrent(cuContext);
+        if (result != CUDA_SUCCESS) {
+            const char* errorStr;
+            cuGetErrorString(result, &errorStr);
+            std::cerr << "Failed to set CUDA context as current: " << errorStr << std::endl;
+            return;
+        }
+
+        // Create CUDA video context lock
+        result = cuvidCtxLockCreate(&cuCtxLock, cuContext);
+        if (result != CUDA_SUCCESS) {
+            const char* errorStr;
+            cuGetErrorString(result, &errorStr);
+            std::cerr << "Failed to create CUDA video context lock: " << errorStr << std::endl;
+            cuCtxDestroy(cuContext);
+            return;
+        }
+
+        // Verify we have the correct context
+        CUcontext current = nullptr;
+        result = cuCtxGetCurrent(&current);
+if (result != CUDA_SUCCESS || current == nullptr) {
+    const char* errorStr;
+    cuGetErrorString(result, &errorStr);
+    std::cerr << "cuCtxGetCurrent failed: " << errorStr << std::endl;
+    return;
+}
+
+if (current != cuContext) {
+    std::cout << "Switching to correct CUDA context..." << std::endl;
+    result = cuCtxSetCurrent(cuContext);
+    if (result != CUDA_SUCCESS) {
+        const char* errorStr;
+        cuGetErrorString(result, &errorStr);
+        std::cerr << "cuCtxSetCurrent failed: " << errorStr << std::endl;
+        return;
+    }
+}
+        // Create the video parser
         CUVIDPARSERPARAMS parserParams = {};
         parserParams.CodecType = cudaVideoCodec_H264;
-        parserParams.ulMaxNumDecodeSurfaces = 1;
+        parserParams.ulMaxNumDecodeSurfaces = 8;
         parserParams.ulClockRate = 1000;
-        parserParams.ulErrorThreshold = 0;
+        parserParams.ulErrorThreshold = 100;
+        parserParams.ulMaxDisplayDelay = 1;  // Minimize display latency
         parserParams.pUserData = this;
         parserParams.pfnDecodePicture = HandlePictureDecode;
         parserParams.pfnDisplayPicture = HandlePictureDisplay;
         parserParams.pfnSequenceCallback = HandleVideoSequence;
-
-        cuvidCreateVideoParser(&cuParser, &parserParams);
+        
+        // Initialize parser with error checking
+        CUresult parserResult = cuvidCreateVideoParser(&cuParser, &parserParams);
+        if (parserResult != CUDA_SUCCESS) {
+            std::cerr << "Failed to create video parser: " << parserResult << std::endl;
+            const char* errorStr;
+            cuGetErrorString(parserResult, &errorStr);
+            std::cerr << "Error description: " << errorStr << std::endl;
+            return;
+        }
+        
+        std::cout << "Video parser created successfully" << std::endl;
     }
 
     void DecodeAndDisplay(const uint8_t* data, size_t size) {
+        std::cout << "Decoding frame of size: " << size << " bytes" << std::endl;
+        
+        // Ensure we're in the correct CUDA context
+        CUcontext current = nullptr;
+        CUresult ctxResult = cuCtxGetCurrent(&current);
+        if (ctxResult != CUDA_SUCCESS || current == nullptr) {
+            std::cerr << "No valid CUDA context when decoding! Error: " << ctxResult << std::endl;
+            return;
+        }
+        
+        if (current != cuContext) {
+            std::cerr << "Current context doesn't match decoder context, switching..." << std::endl;
+            if (cuCtxSetCurrent(cuContext) != CUDA_SUCCESS) {
+                std::cerr << "Failed to switch CUDA context!" << std::endl;
+                return;
+            }
+        }
+
+        if (!cuParser) {
+            std::cerr << "Video parser not initialized!" << std::endl;
+            return;
+        }
+
         CUVIDSOURCEDATAPACKET packet = {};
         packet.payload_size = static_cast<unsigned int>(size);
         packet.payload = data;
         packet.flags = CUVID_PKT_ENDOFPICTURE;
-        cuvidParseVideoData(cuParser, &packet);
+        packet.timestamp = 0;  // Let decoder generate timestamps
+
+        CUresult result = cuvidParseVideoData(cuParser, &packet);
+        if (result != CUDA_SUCCESS) {
+            std::cerr << "Failed to parse video data, error: " << result << std::endl;
+            const char* errorStr;
+            cuGetErrorString(result, &errorStr);
+            std::cerr << "Error description: " << errorStr << std::endl;
+        } else {
+            std::cout << "Successfully parsed video data" << std::endl;
+        }
     }
 
     static int CUDAAPI HandleVideoSequence(void* userData, CUVIDEOFORMAT* format) {
         auto* self = reinterpret_cast<NvDecoder*>(userData);
 
+        std::cout << "Received video sequence:\n"
+                  << "  Codec: " << format->codec << "\n"
+                  << "  Width: " << format->coded_width << "\n"
+                  << "  Height: " << format->coded_height << "\n"
+                  << "  Chroma Format: " << format->chroma_format << "\n"
+                  << "  Bit Depth: " << format->bit_depth_luma_minus8 + 8 << std::endl;
+
         if (self->cuDecoder) {
-            cuvidDestroyDecoder(self->cuDecoder);
+            std::cout << "Destroying existing decoder" << std::endl;
+            CUresult result = cuvidDestroyDecoder(self->cuDecoder);
+            if (result != CUDA_SUCCESS) {
+                std::cerr << "Failed to destroy decoder: " << result << std::endl;
+            }
+            self->cuDecoder = nullptr;
         }
+
+        // Calculate scaled dimensions to fit within 1920x1080
+        int targetWidth = format->coded_width;
+        int targetHeight = format->coded_height;
+        if (targetWidth > 1920 || targetHeight > 1080) {
+            float scale = std::min(1920.0f / targetWidth, 1080.0f / targetHeight);
+            targetWidth = static_cast<int>(targetWidth * scale);
+            targetHeight = static_cast<int>(targetHeight * scale);
+        }
+
+        // Store the dimensions for later use
+        self->width = targetWidth;
+        self->height = targetHeight;
 
         CUVIDDECODECREATEINFO decodeInfo = {};
         decodeInfo.CodecType = format->codec;
@@ -107,37 +368,253 @@ public:
         decodeInfo.ChromaFormat = format->chroma_format;
         decodeInfo.OutputFormat = cudaVideoSurfaceFormat_NV12;
         decodeInfo.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave;
-        decodeInfo.ulTargetWidth = format->coded_width;
-        decodeInfo.ulTargetHeight = format->coded_height;
+        decodeInfo.ulTargetWidth = targetWidth;
+        decodeInfo.ulTargetHeight = targetHeight;
         decodeInfo.ulNumOutputSurfaces = 2;
         decodeInfo.ulCreationFlags = cudaVideoCreate_PreferCUVID;
         decodeInfo.vidLock = self->cuCtxLock;
 
-        CUresult result = cuvidCreateDecoder(&self->cuDecoder, &decodeInfo);
-        if (result != CUDA_SUCCESS) {
-            std::cerr << "cuvidCreateDecoder failed with error code: " << result << std::endl;
+        std::cout << "Creating decoder with parameters:\n"
+                  << "  Target dimensions: " << decodeInfo.ulTargetWidth << "x" << decodeInfo.ulTargetHeight << "\n"
+                  << "  Coded dimensions: " << decodeInfo.ulWidth << "x" << decodeInfo.ulHeight << "\n"
+                  << "  Output format: " << decodeInfo.OutputFormat << "\n"
+                  << "  Chroma format: " << decodeInfo.ChromaFormat << std::endl;
+
+        // Make sure we have a valid CUDA context
+        CUcontext current = nullptr;
+        CUresult ctxResult = cuCtxGetCurrent(&current);
+        if (ctxResult != CUDA_SUCCESS || current == nullptr) {
+            std::cerr << "No valid CUDA context found! Error: " << ctxResult << std::endl;
             return 0;
         }
 
-        std::cout << "Decoder created: " << format->coded_width << "x" << format->coded_height << std::endl;
+        CUresult result = cuvidCreateDecoder(&self->cuDecoder, &decodeInfo);
+        if (result != CUDA_SUCCESS) {
+            std::cerr << "cuvidCreateDecoder failed with error code: " << result << std::endl;
+            const char* errorStr;
+            cuGetErrorString(result, &errorStr);
+            std::cerr << "Error description: " << errorStr << std::endl;
+            return 0;
+        }
+
+        std::cout << "Decoder created successfully: " << format->coded_width << "x" << format->coded_height << std::endl;
         return 1;
     }
 
     static int CUDAAPI HandlePictureDecode(void* userData, CUVIDPICPARAMS* picParams) {
         auto* self = reinterpret_cast<NvDecoder*>(userData);
-        return cuvidDecodePicture(self->cuDecoder, picParams);
+        std::cout << "Decoding picture with CurrPicIdx: " << picParams->CurrPicIdx << std::endl;
+        CUresult result = cuvidDecodePicture(self->cuDecoder, picParams);
+        if (result != CUDA_SUCCESS) {
+            std::cerr << "Failed to decode picture, error: " << result << std::endl;
+            return 0;
+        }
+        std::cout << "Successfully decoded picture" << std::endl;
+        return 1;
+    }
+
+    void SaveFrameToFile(const uint8_t* data, int width, int height, int pitch) {
+        static int frameCount = 0;
+        
+        // Get the executable path
+        char exePath[MAX_PATH];
+        GetModuleFileNameA(NULL, exePath, MAX_PATH);
+        std::string path = std::string(exePath);
+        path = path.substr(0, path.find_last_of("\\/"));
+        std::string framesDir = path + "\\frames";
+        
+        // Create frames directory if it doesn't exist
+        CreateDirectoryA(framesDir.c_str(), NULL);
+        std::cout << "Frames directory: " << framesDir << std::endl;
+        
+        // Create BMP header
+        BITMAPFILEHEADER fileHeader = {};
+        BITMAPINFOHEADER infoHeader = {};
+        
+        fileHeader.bfType = 0x4D42; // "BM"
+        fileHeader.bfSize = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + width * height;
+        fileHeader.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+        
+        infoHeader.biSize = sizeof(BITMAPINFOHEADER);
+        infoHeader.biWidth = width;
+        infoHeader.biHeight = -height; // Negative height for top-down image
+        infoHeader.biPlanes = 1;
+        infoHeader.biBitCount = 8; // 8-bit grayscale
+        infoHeader.biCompression = BI_RGB;
+        infoHeader.biSizeImage = width * height;
+        
+        // Create filename with frame number
+        std::stringstream ss;
+        ss << framesDir << "\\frame_" << std::setw(6) << std::setfill('0') << frameCount++ << ".bmp";
+        std::string fullPath = ss.str();
+        std::cout << "Attempting to save frame to: " << fullPath << std::endl;
+        std::ofstream file(fullPath, std::ios::binary);
+        
+        if (!file.is_open()) {
+            std::cerr << "Failed to open file for writing: " << fullPath << std::endl;
+            return;
+        }
+        
+        if (file.is_open()) {
+            file.write(reinterpret_cast<char*>(&fileHeader), sizeof(BITMAPFILEHEADER));
+            file.write(reinterpret_cast<char*>(&infoHeader), sizeof(BITMAPINFOHEADER));
+            
+            // Write image data line by line due to potential padding in the source
+            std::vector<uint8_t> line(width);
+            for (int y = 0; y < height; y++) {
+                const uint8_t* srcLine = data + y * pitch;
+                memcpy(line.data(), srcLine, width);
+                file.write(reinterpret_cast<char*>(line.data()), width);
+            }
+            file.close();
+            std::cout << "Saved frame to " << ss.str() << std::endl;
+        }
     }
 
     static int CUDAAPI HandlePictureDisplay(void* userData, CUVIDPARSERDISPINFO* dispInfo) {
         auto* self = reinterpret_cast<NvDecoder*>(userData);
         CUdeviceptr dpSrcFrame = 0;
         unsigned int pitch = 0;
+        CUVIDPROCPARAMS vidProcParams = {};
+        std::cout << "Handling picture display" << std::endl;
 
-        cuvidMapVideoFrame(self->cuDecoder, dispInfo->picture_index, &dpSrcFrame, &pitch, nullptr);
+        // Map the decoded frame
+        if (cuvidMapVideoFrame(self->cuDecoder, dispInfo->picture_index, &dpSrcFrame, &pitch, &vidProcParams) != CUDA_SUCCESS) {
+            std::cerr << "Failed to map video frame" << std::endl;
+            return 0;
+        }
+
+        // If we have valid dimensions, create or update the display texture
+        if (self->width > 0 && self->height > 0 && !self->displayTexture) {
+            D3D11_TEXTURE2D_DESC texDesc = {};
+            texDesc.Width = 1920;  // Fixed size for desktop window
+            texDesc.Height = 1080; // Fixed size for desktop window
+            texDesc.MipLevels = 1;
+            texDesc.ArraySize = 1;
+            texDesc.Format = DXGI_FORMAT_NV12;  // Use NV12 format directly
+            texDesc.SampleDesc.Count = 1;
+            texDesc.Usage = D3D11_USAGE_DEFAULT;
+            texDesc.BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
+
+            if (FAILED(g_pd3dDevice->CreateTexture2D(&texDesc, nullptr, &self->displayTexture))) {
+                std::cerr << "Failed to create display texture" << std::endl;
+                cuvidUnmapVideoFrame(self->cuDecoder, dpSrcFrame);
+                return 0;
+            }
+
+            // Create shader resource view
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+            srvDesc.Format = texDesc.Format;
+            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvDesc.Texture2D.MipLevels = 1;
+
+            if (FAILED(g_pd3dDevice->CreateShaderResourceView(self->displayTexture, &srvDesc, &self->textureSRV))) {
+                std::cerr << "Failed to create shader resource view" << std::endl;
+                cuvidUnmapVideoFrame(self->cuDecoder, dpSrcFrame);
+                return 0;
+            }
+
+            // Register the texture with CUDA
+            IDXGIDevice* dxgiDevice = nullptr;
+            if (FAILED(g_pd3dDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice))) {
+                std::cerr << "Failed to get DXGI device" << std::endl;
+                return 0;
+            }
+
+            IDXGIAdapter* adapter = nullptr;
+            if (FAILED(dxgiDevice->GetAdapter(&adapter))) {
+                std::cerr << "Failed to get DXGI adapter" << std::endl;
+                dxgiDevice->Release();
+                return 0;
+            }
+
+            CUdevice cuDevice;
+            CUresult result = cuD3D11GetDevice(&cuDevice, adapter);
+            if (result != CUDA_SUCCESS) {
+                std::cerr << "Failed to get CUDA device for D3D11" << std::endl;
+                adapter->Release();
+                dxgiDevice->Release();
+                return 0;
+            }
+
+            adapter->Release();
+            dxgiDevice->Release();
+
+            result = cuGraphicsD3D11RegisterResource(&self->cuDisplayResource, 
+                                                   self->displayTexture,
+                                                   CU_GRAPHICS_REGISTER_FLAGS_NONE);
+            if (result != CUDA_SUCCESS) {
+                std::cerr << "Failed to register D3D11 texture with CUDA" << std::endl;
+                return 0;
+            }
+        }
+
+        // Copy the frame to the display texture using CUDA-D3D11 interop
+        if (self->displayTexture) {
+            CUresult result = cuGraphicsMapResources(1, &self->cuDisplayResource, 0);
+            if (result != CUDA_SUCCESS) {
+                std::cerr << "Failed to map graphics resource" << std::endl;
+                return 0;
+            }
+            
+            CUarray cuArray;
+            result = cuGraphicsSubResourceGetMappedArray(&cuArray, self->cuDisplayResource, 0, 0);
+            if (result != CUDA_SUCCESS) {
+                cuGraphicsUnmapResources(1, &self->cuDisplayResource, 0);
+                std::cerr << "Failed to get mapped array" << std::endl;
+                return 0;
+            }
+            
+            // Convert NV12 to BGRA and copy to display texture
+            // For now, just copy Y component as grayscale
+            CUDA_MEMCPY2D copyParams = {};
+            copyParams.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+            copyParams.srcDevice = dpSrcFrame;
+            copyParams.srcPitch = pitch;
+            copyParams.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+            copyParams.dstArray = cuArray;
+            copyParams.WidthInBytes = pitch;
+            copyParams.Height = self->height;
+
+            result = cuMemcpy2D(&copyParams);
+            if (result != CUDA_SUCCESS) {
+                cuGraphicsUnmapResources(1, &self->cuDisplayResource, 0);
+                std::cerr << "Failed to copy frame data" << std::endl;
+                return 0;
+            }
+
+            // Save frame to file for debugging
+            std::vector<uint8_t> frameData(pitch * self->height);
+            CUDA_MEMCPY2D downloadParams = {};
+            downloadParams.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+            downloadParams.srcDevice = dpSrcFrame;
+            downloadParams.srcPitch = pitch;
+            downloadParams.dstMemoryType = CU_MEMORYTYPE_HOST;
+            downloadParams.dstHost = frameData.data();
+            downloadParams.dstPitch = pitch;
+            downloadParams.WidthInBytes = pitch;
+            downloadParams.Height = self->height;
+            
+            if (cuMemcpy2D(&downloadParams) == CUDA_SUCCESS) {
+                self->SaveFrameToFile(frameData.data(), self->width, self->height, pitch);
+            }
+            
+            result = cuGraphicsUnmapResources(1, &self->cuDisplayResource, 0);
+            if (result != CUDA_SUCCESS) {
+                std::cerr << "Failed to unmap graphics resource" << std::endl;
+                return 0;
+            }
+            
+            self->frameReady = true;
+        }
+
         cuvidUnmapVideoFrame(self->cuDecoder, dpSrcFrame);
         return 1;
     }
 };
+
+// Forward declare RenderFrame after NvDecoder class definition
+void RenderFrame(NvDecoder* pDecoder);
 
 int main(int argc, char** argv) {
     WSADATA wsaData;
@@ -227,18 +704,38 @@ int main(int argc, char** argv) {
 
     std::vector<uint8_t> buffer;
 
+MSG msg;
 while (true) {
+    // Process all pending Windows messages
+    while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+        
+        if (msg.message == WM_QUIT) {
+            goto cleanup; // Exit both loops
+        }
+    }
+
+    // Make socket non-blocking
+    u_long mode = 1;
+    ioctlsocket(sock, FIONBIO, &mode);
+
     uint8_t packet[MAX_PACKET_SIZE];
     sockaddr_in fromAddr;
     int fromLen = sizeof(fromAddr);
 
-    // ✅ Receive entire UDP packet (header + payload) in one call
+    // Try to receive UDP packet
     int bytesReceived = recvfrom(sock, (char*)packet, MAX_PACKET_SIZE, 0,
                                  (sockaddr*)&fromAddr, &fromLen);
 
     if (bytesReceived == SOCKET_ERROR) {
         int error = WSAGetLastError();
-        if (error == WSAETIMEDOUT) continue;
+        if (error == WSAEWOULDBLOCK || error == WSAETIMEDOUT) {
+            // No data available, just render current frame and continue
+            RenderFrame(&decoder);
+            Sleep(1); // Add a small sleep to prevent CPU spin
+            continue;
+        }
         std::cerr << "Socket error receiving packet: " << error << std::endl;
         continue;
     }
@@ -325,18 +822,41 @@ while (true) {
 
     if (remainingBytes == 0) {
         decoder.DecodeAndDisplay(frameBuffer.data(), frameBuffer.size());
-        RenderFrame();
+        RenderFrame(&decoder);
         frameInProgress = false;
     }
 
-    if (GetAsyncKeyState(VK_ESCAPE)) break;
+    if (GetAsyncKeyState(VK_ESCAPE)) {
+        PostQuitMessage(0);
+        break;
+    }
 }
 
-    // Cleanup
+cleanup:
+    std::cout << "Starting cleanup..." << std::endl;
+    
+    // Restore blocking mode before cleanup
+    u_long mode = 0;
+    ioctlsocket(sock, FIONBIO, &mode);
+
+    // Close all D3D resources first
+    std::cout << "Cleaning up D3D resources..." << std::endl;
     CleanupD3D();
+    
+    // Close socket
+    std::cout << "Closing socket..." << std::endl;
     closesocket(sock);
     WSACleanup();
+    
+    std::cout << "Cleanup complete. Press any key to exit." << std::endl;
     system("pause");
+    
+    // Make sure all console output is flushed
+    std::cout.flush();
+    
+    // Sleep briefly to ensure resources are released
+    Sleep(1000);
+    
     return 0;
 }
 
@@ -345,15 +865,58 @@ HWND InitWindow(HINSTANCE hInstance) {
                        hInstance, NULL, NULL, NULL, NULL,
                        "NVDECClientWindow", NULL };
     RegisterClassExA(&wc);
+    // Create window with default size of 1920x1080
     HWND hWnd = CreateWindowA(wc.lpszClassName, "PiPlayNow Client",
-                              WS_OVERLAPPEDWINDOW, 100, 100, 1280, 720,
+                              WS_OVERLAPPEDWINDOW, 100, 100, 1920, 1080,
                               NULL, NULL, wc.hInstance, NULL);
     ShowWindow(hWnd, SW_SHOWDEFAULT);
     UpdateWindow(hWnd);
     return hWnd;
 }
 
+// Forward declare RenderFrame function
+void RenderFrame(NvDecoder* pDecoder);
+
 bool InitD3D(HWND hWnd) {
+    HRESULT hr;
+
+    // Create DXGI Factory
+    IDXGIFactory* dxgiFactory = nullptr;
+    hr = CreateDXGIFactory(__uuidof(IDXGIFactory), (void**)&dxgiFactory);
+    if (FAILED(hr)) {
+        std::cerr << "Failed to create DXGI Factory" << std::endl;
+        return false;
+    }
+
+    // Find NVIDIA adapter
+    IDXGIAdapter* nvidiaAdapter = nullptr;
+    for (UINT i = 0; ; ++i) {
+        IDXGIAdapter* adapter = nullptr;
+        if (dxgiFactory->EnumAdapters(i, &adapter) == DXGI_ERROR_NOT_FOUND)
+            break;
+
+        DXGI_ADAPTER_DESC desc;
+        adapter->GetDesc(&desc);
+
+        std::wstring name(desc.Description);
+        std::wcout << L"Found adapter: " << name << std::endl;
+        
+        if (name.find(L"NVIDIA") != std::wstring::npos) {
+            nvidiaAdapter = adapter;  // keep this one
+            std::wcout << L"Selected NVIDIA adapter: " << name << std::endl;
+            break;
+        }
+
+        adapter->Release();
+    }
+
+    if (!nvidiaAdapter) {
+        std::cerr << "NVIDIA adapter not found!" << std::endl;
+        dxgiFactory->Release();
+        return false;
+    }
+
+    // Create device and swapchain
     DXGI_SWAP_CHAIN_DESC scd = {};
     scd.BufferCount = 1;
     scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -362,20 +925,128 @@ bool InitD3D(HWND hWnd) {
     scd.SampleDesc.Count = 1;
     scd.Windowed = TRUE;
 
-    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE,
-                                             nullptr, 0, nullptr, 0,
-                                             D3D11_SDK_VERSION, &scd,
-                                             &g_pSwapChain, &g_pd3dDevice,
-                                             nullptr, &g_pImmediateContext))) {
+    // Now use the NVIDIA adapter explicitly
+    hr = D3D11CreateDeviceAndSwapChain(
+        nvidiaAdapter,
+        D3D_DRIVER_TYPE_UNKNOWN, // Must be UNKNOWN when passing adapter
+        nullptr, 
+        0,
+        nullptr,
+        0,
+        D3D11_SDK_VERSION,
+        &scd,
+        &g_pSwapChain,
+        &g_pd3dDevice,
+        nullptr,
+        &g_pImmediateContext
+    );
+
+    // Clean up
+    nvidiaAdapter->Release();
+    dxgiFactory->Release();
+
+    if (FAILED(hr)) {
+        std::cerr << "Failed to create D3D11 device and swapchain" << std::endl;
         return false;
     }
 
+    // Create render target view
     ID3D11Texture2D* pBackBuffer = nullptr;
-    g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBackBuffer);
-    g_pd3dDevice->CreateRenderTargetView(pBackBuffer, nullptr, &g_pRenderTargetView);
-    pBackBuffer->Release();
+    hr = g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBackBuffer);
+    if (FAILED(hr)) return false;
 
+    hr = g_pd3dDevice->CreateRenderTargetView(pBackBuffer, nullptr, &g_pRenderTargetView);
+    pBackBuffer->Release();
+    if (FAILED(hr)) return false;
+
+    // Compile pixel shader
+    ID3DBlob* pPSBlob = nullptr;
+    ID3DBlob* pErrorBlob = nullptr;
+    hr = D3DCompile(g_pixelShaderCode, strlen(g_pixelShaderCode), nullptr, nullptr, nullptr,
+                    "main", "ps_4_0", 0, 0, &pPSBlob, &pErrorBlob);
+    
+    if (FAILED(hr)) {
+        if (pErrorBlob) {
+            std::cerr << "Shader compilation failed: " << (char*)pErrorBlob->GetBufferPointer() << std::endl;
+            pErrorBlob->Release();
+        }
+        return false;
+    }
+
+    // Create pixel shader
+    hr = g_pd3dDevice->CreatePixelShader(pPSBlob->GetBufferPointer(),
+                                        pPSBlob->GetBufferSize(),
+                                        nullptr,
+                                        &g_pPixelShader);
+    pPSBlob->Release();
+    if (FAILED(hr)) return false;
+
+    // Create sampler state
+    D3D11_SAMPLER_DESC sampDesc = {};
+    sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sampDesc.MinLOD = 0;
+    sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+
+    hr = g_pd3dDevice->CreateSamplerState(&sampDesc, &g_pSamplerState);
+    if (FAILED(hr)) return false;
+
+    // Compile vertex shader
+    ID3DBlob* pVSBlob = nullptr;
+    hr = D3DCompile(g_vertexShaderCode, strlen(g_vertexShaderCode), nullptr, nullptr, nullptr,
+                    "main", "vs_4_0", 0, 0, &pVSBlob, &pErrorBlob);
+    
+    if (FAILED(hr)) {
+        if (pErrorBlob) {
+            std::cerr << "Vertex shader compilation failed: " << (char*)pErrorBlob->GetBufferPointer() << std::endl;
+            pErrorBlob->Release();
+        }
+        return false;
+    }
+
+    // Create vertex shader
+    hr = g_pd3dDevice->CreateVertexShader(pVSBlob->GetBufferPointer(),
+                                         pVSBlob->GetBufferSize(),
+                                         nullptr,
+                                         &g_pVertexShader);
+    if (FAILED(hr)) {
+        pVSBlob->Release();
+        return false;
+    }
+
+    // Create input layout
+    D3D11_INPUT_ELEMENT_DESC layout[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 }
+    };
+
+    hr = g_pd3dDevice->CreateInputLayout(layout, 2, pVSBlob->GetBufferPointer(),
+                                       pVSBlob->GetBufferSize(), &g_pInputLayout);
+    pVSBlob->Release();
+    if (FAILED(hr)) return false;
+
+    // Create vertex buffer
+    D3D11_BUFFER_DESC bd = {};
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.ByteWidth = sizeof(g_QuadVertices);
+    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+
+    D3D11_SUBRESOURCE_DATA initData = {};
+    initData.pSysMem = g_QuadVertices;
+
+    hr = g_pd3dDevice->CreateBuffer(&bd, &initData, &g_pVertexBuffer);
+    if (FAILED(hr)) return false;
+
+    // Set up the pipeline
     g_pImmediateContext->OMSetRenderTargets(1, &g_pRenderTargetView, nullptr);
+    g_pImmediateContext->VSSetShader(g_pVertexShader, nullptr, 0);
+    g_pImmediateContext->PSSetShader(g_pPixelShader, nullptr, 0);
+    g_pImmediateContext->PSSetSamplers(0, 1, &g_pSamplerState);
+    g_pImmediateContext->IASetInputLayout(g_pInputLayout);
+    
     return true;
 }
 
@@ -385,10 +1056,63 @@ void CleanupD3D() {
     if (g_pSwapChain) g_pSwapChain->Release();
     if (g_pImmediateContext) g_pImmediateContext->Release();
     if (g_pd3dDevice) g_pd3dDevice->Release();
+    if (g_pPixelShader) g_pPixelShader->Release();
+    if (g_pSamplerState) g_pSamplerState->Release();
+    if (g_pVertexBuffer) g_pVertexBuffer->Release();
+    if (g_pInputLayout) g_pInputLayout->Release();
+    if (g_pVertexShader) g_pVertexShader->Release();
 }
 
-void RenderFrame() {
-    float clearColor[4] = { 0.1f, 0.1f, 0.1f, 1.0f };
+void RenderFrame(NvDecoder* pDecoder) {
+    static int frameCount = 0;
+    // Clear the back buffer
+    float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     g_pImmediateContext->ClearRenderTargetView(g_pRenderTargetView, clearColor);
+    
+    // If we have a decoded frame, render it
+    if (pDecoder && pDecoder->getDisplayTexture() && pDecoder->isFrameReady()) {
+        std::cout << "Rendering frame " << frameCount++ << ", texture: " << pDecoder->getDisplayTexture() 
+                  << ", size: " << pDecoder->width << "x" << pDecoder->height << std::endl;
+
+        // Set up the viewport to match the back buffer
+        D3D11_VIEWPORT viewport = {};
+        viewport.Width = static_cast<float>(pDecoder->width);
+        viewport.Height = static_cast<float>(pDecoder->height);
+        viewport.MinDepth = 0.0f;
+        viewport.MaxDepth = 1.0f;
+        g_pImmediateContext->RSSetViewports(1, &viewport);
+
+        // Create shader resource view if not already created
+        ID3D11ShaderResourceView* textureSRV = nullptr;
+        ID3D11Texture2D* displayTex = pDecoder->getDisplayTexture();
+        
+        if (displayTex) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+            srvDesc.Format = DXGI_FORMAT_NV12;  // Use the NV12 format
+            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvDesc.Texture2D.MipLevels = 1;
+            
+            HRESULT hr = g_pd3dDevice->CreateShaderResourceView(displayTex, &srvDesc, &textureSRV);
+            if (SUCCEEDED(hr)) {
+                // Set the texture and sampler
+                g_pImmediateContext->PSSetShaderResources(0, 1, &textureSRV);
+                
+                // Set vertex buffer
+                UINT stride = sizeof(Vertex);
+                UINT offset = 0;
+                g_pImmediateContext->IASetVertexBuffers(0, 1, &g_pVertexBuffer, &stride, &offset);
+                g_pImmediateContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                
+                // Draw the quad
+                g_pImmediateContext->Draw(4, 0); // Draw 4 vertices for a fullscreen quad
+                
+                textureSRV->Release();
+            } else {
+                std::cerr << "Failed to create shader resource view" << std::endl;
+            }
+        }
+    }
+
+    // Present the frame
     g_pSwapChain->Present(1, 0);
 }
