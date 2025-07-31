@@ -8,6 +8,6 @@ start "PiPlayNow Server" cmd /k "cd /d %~dp0\server\build\Release && piplaynow_s
 timeout /t 3
 
 :: Start the client connecting to the server
-start "PiPlayNow Client" cmd /k "cd /d %~dp0\client\build\Release && piplaynow_client.exe 127.0.0.1 8888"
+start "PiPlayNow Client" cmd /k "cd /d %~dp0\client\build\Release && piplaynow_client.exe"
 
 echo Both applications have been started.

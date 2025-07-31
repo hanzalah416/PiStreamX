@@ -44,31 +44,6 @@ if(WIN32)
         _CRT_SECURE_NO_WARNINGS  # Disable warnings about unsafe functions
         DEBUG_NETWORK  # Enable network debugging
     )
-    
-    # Create a debug version with additional debugging info
-    add_executable(piplaynow_client_debug 
-        main.cpp
-    )
-    
-    # Link libraries for debug version
-    target_link_libraries(piplaynow_client_debug
-        d3d11.lib
-        dxgi.lib
-        ws2_32.lib
-        userenv.lib
-        # NVIDIA Video Codec SDK libraries
-        "${NVIDIA_VIDEO_CODEC_SDK_PATH}/Lib/x64/nvcuvid.lib"
-        "${NVIDIA_VIDEO_CODEC_SDK_PATH}/Lib/x64/nvencodeapi.lib"
-    )
-    
-    # Add debug flags
-    target_compile_definitions(piplaynow_client_debug PRIVATE
-        WIN32_LEAN_AND_MEAN
-        NOMINMAX
-        _CRT_SECURE_NO_WARNINGS
-        DEBUG_NETWORK
-        DEBUG_VERBOSE
-    )
 endif()
 
 # For Linux/Raspberry Pi
