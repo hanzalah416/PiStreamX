@@ -11,16 +11,46 @@
 #include <atomic>
 #include <fstream>
 #include <string>
+#include <iostream>
+#include <chrono>
+#include <thread>
+#include <vector>
+#include <mutex>
+#include <atomic>
+#include <fstream>
+#include <string>
+#include <limits>
+#include <cstddef>
+#include <cstdint>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
-#include <algorithm> // For std::min
+#include <algorithm>
 
 // Windows and Network includes (order matters!)
 #include <WinSock2.h>
 #include <windows.h>
 #include <WS2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
+
+constexpr uint8_t MAGIC_V1 = 0x1A; // Magic number for protocol version 1
+
+// Packet structures must match client exactly
+#pragma pack(push, 1)
+struct PacketHeader {
+    uint8_t  magic;      // Protocol version identifier
+    uint8_t  flags;      // Flags (bit 0: start of frame, bit 1: end of frame)
+    uint16_t packetId;   // Sequence number within frame
+    uint16_t payloadSize; // Size of payload
+    uint16_t frameId;    // Frame identifier
+};
+
+struct FrameInfo {
+    uint32_t totalSize;  // Total frame size
+    uint16_t totalPackets; // Total number of packets
+    uint16_t reserved;   // Reserved for future use
+};
+#pragma pack(pop)
 
 // DirectX includes
 #include <d3d11.h>
@@ -884,20 +914,40 @@ private:
     }
 };
 
+namespace UDPServerConstants {
+    static constexpr size_t MAX_PACKET_SIZE = 65507;      // Maximum safe UDP packet size
+    static constexpr size_t HEADER_SIZE = sizeof(PacketHeader);
+    static constexpr size_t FRAME_INFO_SIZE = sizeof(FrameInfo);
+    static constexpr size_t MAX_PAYLOAD_SIZE = MAX_PACKET_SIZE - HEADER_SIZE;
+    static constexpr size_t RECEIVE_BUFFER_SIZE = MAX_PACKET_SIZE;  // Buffer for recvfrom()
+}
+
 // Simple UDP networking class
 class UDPServer {
 private:
     SOCKET serverSocket;
     sockaddr_in clientAddr;
-    bool clientConnected = false;
+    bool clientConnected;
+    std::vector<uint8_t> receiveBuffer;
+
+    void cleanup() {
+        if (serverSocket != INVALID_SOCKET) {
+            closesocket(serverSocket);
+            serverSocket = INVALID_SOCKET;
+        }
+        WSACleanup();
+    }
     
 public:
-    UDPServer() : serverSocket(INVALID_SOCKET) {}
+    UDPServer() : serverSocket(INVALID_SOCKET), clientConnected(false) {}
     ~UDPServer() {
         cleanup();
     }
     
     bool initialize(int port = 8888) {
+        // Initialize receive buffer
+        receiveBuffer.resize(UDPServerConstants::RECEIVE_BUFFER_SIZE);
+        
         // Initialize Winsock
         WSADATA wsaData;
         if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
@@ -941,14 +991,15 @@ public:
             return true;
         }
         
-        char buffer[1024];
         int addrLen = sizeof(clientAddr);
         
         auto startTime = std::chrono::steady_clock::now();
         
         while (true) {
-            // Check for a connection request packet
-            int bytesReceived = recvfrom(serverSocket, buffer, sizeof(buffer), 0, (sockaddr*)&clientAddr, &addrLen);
+            // Check for a connection request packet using properly sized buffer
+            int bytesReceived = recvfrom(serverSocket, reinterpret_cast<char*>(receiveBuffer.data()), 
+                                       static_cast<int>(receiveBuffer.size()), 0, 
+                                       (sockaddr*)&clientAddr, &addrLen);
             
             if (bytesReceived > 0) {
                 char clientIP[INET_ADDRSTRLEN];
@@ -980,51 +1031,109 @@ public:
         if (!clientConnected) {
             return false;
         }
+
+        static uint16_t frameId = 0;
+        const size_t totalSize = frameData.size();
         
-        // Simple protocol: 8-byte header with frame size followed by frame data
-        uint64_t frameSize = frameData.size();
-        
-        // Send header
-        if (sendto(serverSocket, (const char*)&frameSize, sizeof(frameSize), 0, (sockaddr*)&clientAddr, sizeof(clientAddr)) == SOCKET_ERROR) {
-            std::cerr << "Failed to send frame header: " << WSAGetLastError() << std::endl;
+        // Check if frame size exceeds what we can handle
+        if (totalSize > UINT32_MAX) {
+            std::cerr << "Frame size " << totalSize << " exceeds maximum supported size" << std::endl;
             return false;
         }
         
-        // Send frame data (may need to fragment for large frames)
-        const size_t MAX_UDP_PAYLOAD = 1400; // Stay below typical MTU
+        // Calculate total packets needed
+        const size_t calculatedPackets = (totalSize + UDPServerConstants::MAX_PAYLOAD_SIZE - 1) / UDPServerConstants::MAX_PAYLOAD_SIZE;
         
-        size_t bytesSent = 0;
-        while (bytesSent < frameData.size()) {
-            size_t chunkSize = (MAX_UDP_PAYLOAD < (frameData.size() - bytesSent)) ? MAX_UDP_PAYLOAD : (frameData.size() - bytesSent);
+        // Check if packet count exceeds uint16_t range
+        if (calculatedPackets > UINT16_MAX) {
+            std::cerr << "Required packet count " << calculatedPackets 
+                      << " exceeds maximum supported packets (" << UINT16_MAX << ")" << std::endl;
+            return false;
+        }
+        
+        const uint16_t totalPackets = static_cast<uint16_t>(calculatedPackets);
+        
+        // Prepare frame info
+        FrameInfo frameInfo;
+        frameInfo.totalSize = static_cast<uint32_t>(totalSize);
+        frameInfo.totalPackets = totalPackets;
+        frameInfo.reserved = 0;
+        
+        std::cout << "Sending frame " << frameId << " (size: " << totalSize 
+                  << ", packets: " << totalPackets << ")" << std::endl;
+                  
+        // Send packets
+        for (uint16_t packetId = 0; packetId < totalPackets; packetId++) {
+            // Calculate starting offset in frame data
+            size_t prevPacketPayload = UDPServerConstants::MAX_PAYLOAD_SIZE;
+            if (packetId == 0) {
+                prevPacketPayload -= UDPServerConstants::FRAME_INFO_SIZE;
+            }
+            size_t offset = packetId * prevPacketPayload;
+            size_t remaining = totalSize - offset;
             
-            int result = sendto(
-                serverSocket,
-                (const char*)frameData.data() + bytesSent,
-                static_cast<int>(chunkSize),
-                0,
-                (sockaddr*)&clientAddr,
-                sizeof(clientAddr)
-            );
+            // For first packet, account for FrameInfo in payload size
+            size_t maxPayload = (packetId == 0) 
+                ? UDPServerConstants::MAX_PAYLOAD_SIZE - UDPServerConstants::FRAME_INFO_SIZE
+                : UDPServerConstants::MAX_PAYLOAD_SIZE;
+                
+            uint16_t payloadSize = static_cast<uint16_t>(std::min(remaining, maxPayload));
             
+            // Prepare packet header
+            PacketHeader header;
+            header.magic = MAGIC_V1;
+            header.flags = (packetId == 0) ? 0x01 : 0x00; // Set start flag for first packet
+            header.flags |= (packetId == totalPackets - 1) ? 0x02 : 0x00; // Set end flag for last packet
+            header.packetId = packetId;
+            header.payloadSize = payloadSize;
+            header.frameId = frameId;
+            
+            // Log packet header we're about to send
+            std::cout << "Sending packet header:"
+                      << "\n  Magic: 0x" << std::hex << static_cast<int>(header.magic)
+                      << "\n  Flags: 0x" << std::hex << static_cast<int>(header.flags)
+                      << "\n  Packet ID: " << std::dec << header.packetId
+                      << "\n  Frame ID: " << header.frameId
+                      << "\n  Payload Size: " << header.payloadSize << " bytes" << std::endl;
+            
+            // Create complete packet
+            std::vector<uint8_t> packet;
+            packet.reserve(sizeof(PacketHeader) + (packetId == 0 ? sizeof(FrameInfo) : 0) + payloadSize);
+            
+            // Add header
+            const uint8_t* headerBytes = reinterpret_cast<const uint8_t*>(&header);
+            packet.insert(packet.end(), headerBytes, headerBytes + sizeof(PacketHeader));
+            
+            // Add frame info for first packet
+            if (packetId == 0) {
+                const uint8_t* frameInfoBytes = reinterpret_cast<const uint8_t*>(&frameInfo);
+                packet.insert(packet.end(), frameInfoBytes, frameInfoBytes + sizeof(FrameInfo));
+            }
+            
+            // Add payload
+            packet.insert(packet.end(), 
+                         frameData.begin() + offset,
+                         frameData.begin() + offset + payloadSize);
+                         
+            // Send packet
+            int result = sendto(serverSocket, 
+                              reinterpret_cast<const char*>(packet.data()),
+                              static_cast<int>(packet.size()),
+                              0, (sockaddr*)&clientAddr, sizeof(clientAddr));
+                              
             if (result == SOCKET_ERROR) {
-                std::cerr << "Failed to send frame data: " << WSAGetLastError() << std::endl;
+                int error = WSAGetLastError();
+                std::cerr << "Failed to send packet " << packetId << "/" << totalPackets 
+                          << ". Error: " << error << std::endl;
                 return false;
             }
             
-            bytesSent += chunkSize;
+            std::cout << "Sent packet " << packetId << "/" << totalPackets 
+                      << " (size: " << packet.size() << " bytes)" << std::endl;
         }
         
+        frameId++;
         return true;
-    }
-    
-private:
-    void cleanup() {
-        if (serverSocket != INVALID_SOCKET) {
-            closesocket(serverSocket);
-            serverSocket = INVALID_SOCKET;
-        }
-        
-        WSACleanup();
     }
 };
 

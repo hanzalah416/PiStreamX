@@ -19,33 +19,29 @@
 #define SERVER_PORT 8888
 #define SERVER_IP "127.0.0.1"
 #define MAX_PACKET_SIZE 65507  // Maximum safe UDP packet size
-#define HEADER_MAGIC 0x1234ABCD // Magic number to verify frame headers
-#define PACKET_MAGIC 0x5678BEEF // Magic number to verify packets
+#define MAGIC_V1 0x1A // Simple 1-byte magic number for protocol version 1
 
-// Frame header structure
+// Minimal packet header (8 bytes)
 #pragma pack(push, 1)
-struct FrameHeader {
-    uint32_t magic;      // Should be HEADER_MAGIC
-    uint32_t frameSize;  // Total size of frame data
-    uint32_t timestamp;  // Frame timestamp
-    uint16_t width;      // Frame width
-    uint16_t height;     // Frame height
+struct PacketHeader {
+    uint8_t  magic;      // Protocol version identifier
+    uint8_t  flags;      // Flags (bit 0: start of frame, bit 1: end of frame)
+    uint16_t packetId;   // Sequence number within frame
+    uint16_t payloadSize; // Size of payload
+    uint16_t frameId;    // Frame identifier
 };
 
-// Packet header structure
-struct PacketHeader {
-    uint32_t magic;      // Should be PACKET_MAGIC
-    uint32_t frameId;    // Which frame this packet belongs to
-    uint16_t packetId;   // Index of this packet
-    uint16_t totalPackets; // Total number of packets for this frame
-    uint16_t payloadSize; // Size of the payload following this header
-    uint16_t offset;      // Offset in the final frame buffer
+// Extended header for start-of-frame packets (8 additional bytes)
+struct FrameInfo {
+    uint32_t totalSize;  // Total frame size
+    uint16_t totalPackets; // Total number of packets
+    uint16_t reserved;   // Reserved for future use
 };
 #pragma pack(pop)
 
 // Maximum sizes
-constexpr size_t MAX_HEADER_SIZE = sizeof(FrameHeader);
 constexpr size_t MAX_PACKET_HEADER_SIZE = sizeof(PacketHeader);
+constexpr size_t MAX_FRAME_INFO_SIZE = sizeof(FrameInfo);
 constexpr size_t MAX_PACKET_PAYLOAD_SIZE = MAX_PACKET_SIZE - MAX_PACKET_HEADER_SIZE;
 
 ID3D11Device* g_pd3dDevice = nullptr;
@@ -230,122 +226,109 @@ int main(int argc, char** argv) {
     decoder.Init();
 
     std::vector<uint8_t> buffer;
-uint8_t packet[MAX_PACKET_SIZE];
 
 while (true) {
-    PacketHeader packetHeader;
+    uint8_t packet[MAX_PACKET_SIZE];
     sockaddr_in fromAddr;
     int fromLen = sizeof(fromAddr);
-    
-    // Receive packet header first
-    int bytesReceived = recvfrom(sock, (char*)&packetHeader, sizeof(packetHeader), 0,
-                                (sockaddr*)&fromAddr, &fromLen);
-    
+
+    // ✅ Receive entire UDP packet (header + payload) in one call
+    int bytesReceived = recvfrom(sock, (char*)packet, MAX_PACKET_SIZE, 0,
+                                 (sockaddr*)&fromAddr, &fromLen);
+
     if (bytesReceived == SOCKET_ERROR) {
         int error = WSAGetLastError();
-        if (error == WSAETIMEDOUT) {
-            continue; // Silent timeout
-        } else if (error == WSAEMSGSIZE) {
-            std::cerr << "Packet header too large. Please check protocol version." << std::endl;
-            continue;
-        } else {
-            std::cerr << "Socket error receiving packet header: " << error << std::endl;
-            continue;
-        }
-    }
-    
-    if (bytesReceived != sizeof(packetHeader)) {
-        std::cerr << "Incomplete packet header. Expected: " << sizeof(packetHeader)
-                  << ", Got: " << bytesReceived << std::endl;
+        if (error == WSAETIMEDOUT) continue;
+        std::cerr << "Socket error receiving packet: " << error << std::endl;
         continue;
     }
-    
-    // Verify packet header magic
-    if (packetHeader.magic != PACKET_MAGIC) {
-        std::cerr << "Invalid packet magic received: 0x" << std::hex << packetHeader.magic << std::endl;
+
+    // ✅ Parse header
+    if (bytesReceived < sizeof(PacketHeader)) {
+        std::cerr << "Received packet too small to contain header." << std::endl;
         continue;
     }
-    
-    // Validate payload size
+
+    PacketHeader packetHeader;
+    memcpy(&packetHeader, packet, sizeof(PacketHeader));
+
+    std::cout << "Received packet header:"
+              << "\n  Magic: 0x" << std::hex << static_cast<int>(packetHeader.magic)
+              << "\n  Flags: 0x" << std::hex << static_cast<int>(packetHeader.flags)
+              << "\n  Packet ID: " << std::dec << packetHeader.packetId
+              << "\n  Frame ID: " << packetHeader.frameId
+              << "\n  Payload Size: " << packetHeader.payloadSize << " bytes" << std::endl;
+
+    if (packetHeader.magic != MAGIC_V1) {
+        std::cerr << "Invalid magic number!" << std::endl;
+        continue;
+    }
+
     if (packetHeader.payloadSize == 0 || packetHeader.payloadSize > MAX_PACKET_PAYLOAD_SIZE) {
-        std::cerr << "Invalid payload size in packet: " << packetHeader.payloadSize << std::endl;
+        std::cerr << "Invalid payload size!" << std::endl;
         continue;
     }
-    
+
+    const uint8_t* payload = packet + sizeof(PacketHeader);
+    int payloadBytes = bytesReceived - sizeof(PacketHeader);
+
+    if (payloadBytes < packetHeader.payloadSize) {
+        std::cerr << "Truncated payload. Expected: " << packetHeader.payloadSize
+                  << ", Got: " << payloadBytes << std::endl;
+        continue;
+    }
+
     static std::vector<uint8_t> frameBuffer;
-    static uint32_t currentFrameId = 0;
+    static uint16_t currentFrameId = 0;
     static size_t remainingBytes = 0;
-    
-    // If this is the first packet of a new frame
-    if (packetHeader.packetId == 0) {
-        frameBuffer.resize(packetHeader.payloadSize * packetHeader.totalPackets);
-        currentFrameId = packetHeader.frameId;
-        remainingBytes = frameBuffer.size();
-        std::cout << "Starting new frame: " << currentFrameId 
-                  << " (packets: " << packetHeader.totalPackets << ")" << std::endl;
-    }
-    
-    // Verify frame continuity
-    if (packetHeader.frameId != currentFrameId) {
-        std::cerr << "Unexpected frame ID. Expected: " << currentFrameId 
-                  << ", Got: " << packetHeader.frameId << std::endl;
-        continue;
-    }
-    
-    // Receive packet payload
-    int bytes = recvfrom(sock, (char*)packet, packetHeader.payloadSize, 0,
-                        (sockaddr*)&fromAddr, &fromLen);
-        
-    if (bytes == SOCKET_ERROR) {
-        int error = WSAGetLastError();
-        if (error == WSAETIMEDOUT) {
-            std::cerr << "Packet " << packetHeader.packetId << "/" << packetHeader.totalPackets 
-                     << " timeout, retrying..." << std::endl;
-            continue; // Try the same packet again
-        } else if (error == WSAEMSGSIZE) {
-            std::cerr << "Packet too large for buffer. Actual size needed: " << bytes << std::endl;
-            continue;
-        } else {
-            std::cerr << "Failed to receive packet " << packetHeader.packetId << "/" 
-                     << packetHeader.totalPackets << ". Error: " << error << std::endl;
+    static uint16_t expectedPackets = 0;
+    static bool frameInProgress = false;
+
+    // Handle new frame start
+    if (packetHeader.flags & 0x01) {
+        if (payloadBytes < sizeof(FrameInfo)) {
+            std::cerr << "FrameInfo too small!" << std::endl;
             continue;
         }
+
+        FrameInfo frameInfo;
+        memcpy(&frameInfo, payload, sizeof(FrameInfo));
+
+        std::cout << "Starting new frame: " << packetHeader.frameId
+                  << " (size: " << frameInfo.totalSize
+                  << ", packets: " << frameInfo.totalPackets << ")" << std::endl;
+
+        frameBuffer.resize(frameInfo.totalSize);
+        currentFrameId = packetHeader.frameId;
+        remainingBytes = frameInfo.totalSize;
+        expectedPackets = frameInfo.totalPackets;
+        frameInProgress = true;
+
+        payload += sizeof(FrameInfo);
+        payloadBytes -= sizeof(FrameInfo);
     }
-    
-    // Verify packet is from the expected server
-    if (fromAddr.sin_addr.s_addr != serverAddr.sin_addr.s_addr || 
-        fromAddr.sin_port != serverAddr.sin_port) {
-        std::cerr << "Received packet from unexpected source" << std::endl;
+
+    if (!frameInProgress || packetHeader.frameId != currentFrameId) {
+        std::cerr << "Unexpected frame state or frame ID mismatch." << std::endl;
         continue;
     }
-    
-    // Validate packet size
-    if (bytes <= 0 || bytes > packetHeader.payloadSize) {
-        std::cerr << "Invalid packet size: " << bytes << std::endl;
+
+    size_t offset = packetHeader.packetId * MAX_PACKET_PAYLOAD_SIZE;
+
+    if (offset + payloadBytes > frameBuffer.size()) {
+        std::cerr << "Payload would overflow frame buffer." << std::endl;
         continue;
     }
-    
-    // Calculate offset in frame buffer
-    size_t offset = packetHeader.offset;
-    
-    // Check for buffer overflow
-    if (offset + bytes > frameBuffer.size()) {
-        std::cerr << "Buffer overflow prevented. Offset: " << offset 
-                 << ", Incoming: " << bytes << ", Total: " << frameBuffer.size() << std::endl;
-        continue;
-    }
-    
-    // Copy the data to the correct position in the frame buffer
-    std::copy(packet, packet + bytes, frameBuffer.begin() + offset);
-    remainingBytes -= bytes;
-    
-    // If we've received all the data for this frame
+
+    std::copy(payload, payload + payloadBytes, frameBuffer.begin() + offset);
+    remainingBytes -= payloadBytes;
+
     if (remainingBytes == 0) {
         decoder.DecodeAndDisplay(frameBuffer.data(), frameBuffer.size());
         RenderFrame();
+        frameInProgress = false;
     }
-    
-    // Check for exit condition
+
     if (GetAsyncKeyState(VK_ESCAPE)) break;
 }
 
