@@ -1,3 +1,8 @@
+/*
+* PiPlayNow - Low Latency Screen Capture and Encoding
+* Based on NVIDIA Video Codec SDK examples
+*/
+
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -9,6 +14,7 @@
 #include <ctime>
 #include <iomanip>
 #include <sstream>
+#include <algorithm> // For std::min
 
 // Windows and Network includes (order matters!)
 #include <WinSock2.h>
@@ -16,19 +22,18 @@
 #include <WS2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
 
-// CUDA includes (must come before NVENC and DirectX)
-#ifdef _WIN32
-#include <cuda.h>
-#pragma comment(lib, "cuda.lib")
-#pragma comment(lib, "cudart.lib")
-#endif
-
 // DirectX includes
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <wrl/client.h> // For ComPtr
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
 
 // NVIDIA Video Codec SDK includes
 #include "nvEncodeAPI.h"
+#pragma comment(lib, "nvencodeapi.lib")
+
+using Microsoft::WRL::ComPtr;
 
 // Telemetry
 struct FrameTelemetry {
@@ -56,6 +61,9 @@ public:
         std::stringstream ss;
         ss << "session_" << std::put_time(std::localtime(&in_time_t), "%Y%m%d_%H%M%S");
         sessionId = ss.str();
+        
+        // Create logs directory if it doesn't exist
+        CreateDirectoryA("logs", NULL);
         
         // Open log file
         logFile.open("logs/" + sessionId + ".csv");
@@ -104,10 +112,10 @@ public:
 // DXGI screen capture class
 class ScreenCapture {
 private:
-    ID3D11Device* d3dDevice = nullptr;
-    ID3D11DeviceContext* d3dContext = nullptr;
-    IDXGIOutputDuplication* dxgiOutputDuplication = nullptr;
-    ID3D11Texture2D* capturedTexture = nullptr;
+    ComPtr<ID3D11Device> d3d11Device;
+    ComPtr<ID3D11DeviceContext> d3d11Context;
+    ComPtr<IDXGIOutputDuplication> dxgiOutputDuplication;
+    ComPtr<ID3D11Texture2D> capturedTexture;
     int width = 1920;
     int height = 1080;
 
@@ -121,31 +129,30 @@ public:
         // Create D3D11 device
         D3D_FEATURE_LEVEL featureLevel;
         HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, 
-                                      D3D11_SDK_VERSION, &d3dDevice, &featureLevel, &d3dContext);
+                                      D3D11_SDK_VERSION, &d3d11Device, &featureLevel, &d3d11Context);
         if (FAILED(hr)) {
             std::cerr << "Failed to create D3D11 device. Error code: " << hr << std::endl;
             return false;
         }
         
         // Get DXGI device
-        IDXGIDevice* dxgiDevice = nullptr;
-        hr = d3dDevice->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDevice));
+        ComPtr<IDXGIDevice> dxgiDevice;
+        hr = d3d11Device.As(&dxgiDevice);
         if (FAILED(hr)) {
             std::cerr << "Failed to get DXGI device. Error code: " << hr << std::endl;
             return false;
         }
         
         // Get DXGI adapter
-        IDXGIAdapter* dxgiAdapter = nullptr;
+        ComPtr<IDXGIAdapter> dxgiAdapter;
         hr = dxgiDevice->GetAdapter(&dxgiAdapter);
-        dxgiDevice->Release();
         if (FAILED(hr)) {
             std::cerr << "Failed to get DXGI adapter. Error code: " << hr << std::endl;
             return false;
         }
         
         // Get output (monitor)
-        IDXGIOutput* dxgiOutput = nullptr;
+        ComPtr<IDXGIOutput> dxgiOutput;
         bool outputFound = false;
         
         // First, enumerate and display all outputs
@@ -160,7 +167,7 @@ public:
                 std::cout << "  Attached to desktop: " << (desc.AttachedToDesktop ? "Yes" : "No") << std::endl;
             }
             
-            dxgiOutput->Release();
+            dxgiOutput.Reset();
             ++i;
         }
         
@@ -171,31 +178,34 @@ public:
             hr = dxgiAdapter->EnumOutputs(j, &dxgiOutput);
             if (SUCCEEDED(hr)) {
                 // Query for IDXGIOutput1
-                IDXGIOutput1* dxgiOutput1 = nullptr;
-                hr = dxgiOutput->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&dxgiOutput1));
+                ComPtr<IDXGIOutput1> dxgiOutput1;
+                hr = dxgiOutput.As(&dxgiOutput1);
                 
                 if (SUCCEEDED(hr)) {
                     // Create desktop duplication
-                    hr = dxgiOutput1->DuplicateOutput(d3dDevice, &dxgiOutputDuplication);
-                    dxgiOutput1->Release();
+                    hr = dxgiOutput1->DuplicateOutput(d3d11Device.Get(), &dxgiOutputDuplication);
                     
                     if (SUCCEEDED(hr)) {
                         std::cout << "Successfully created desktop duplication for output " << j << std::endl;
                         outputFound = true;
-                        dxgiOutput->Release();
-                        break; // Successfully created duplication
+                        
+                        // Get output description for dimensions
+                        DXGI_OUTPUT_DESC outputDesc;
+                        dxgiOutput->GetDesc(&outputDesc);
+                        width = outputDesc.DesktopCoordinates.right - outputDesc.DesktopCoordinates.left;
+                        height = outputDesc.DesktopCoordinates.bottom - outputDesc.DesktopCoordinates.top;
+                        
+                        std::cout << "Using DXGI Desktop Duplication for screen capture" << std::endl;
+                        std::cout << "Capture dimensions: " << width << "x" << height << std::endl;
+                        break;
                     } else {
                         std::cerr << "Failed to create desktop duplication for output " << j << ". Error code: " << hr << std::endl;
                     }
                 } else {
                     std::cerr << "Failed to get IDXGIOutput1 for output " << j << ". Error code: " << hr << std::endl;
                 }
-                
-                dxgiOutput->Release();
             }
         }
-        
-        dxgiAdapter->Release();
         
         if (!outputFound) {
             std::cerr << "Failed to create desktop duplication for any output." << std::endl;
@@ -215,7 +225,7 @@ public:
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         
-        hr = d3dDevice->CreateTexture2D(&desc, nullptr, &capturedTexture);
+        hr = d3d11Device->CreateTexture2D(&desc, nullptr, &capturedTexture);
         if (FAILED(hr)) {
             std::cerr << "Failed to create texture. Error code: " << hr << std::endl;
             return false;
@@ -240,8 +250,8 @@ public:
         }
         
         // Get the desktop texture
-        ID3D11Texture2D* desktopTexture = nullptr;
-        hr = desktopResource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&desktopTexture));
+        ComPtr<ID3D11Texture2D> desktopTexture;
+        hr = desktopResource->QueryInterface(IID_PPV_ARGS(&desktopTexture));
         desktopResource->Release();
         if (FAILED(hr)) {
             std::cerr << "Failed to query desktop texture. Error code: " << hr << std::endl;
@@ -249,1026 +259,838 @@ public:
             return false;
         }
         
-        // Copy to our staging texture
-        d3dContext->CopyResource(capturedTexture, desktopTexture);
-        desktopTexture->Release();
+        // Copy the desktop texture to our staging texture
+        d3d11Context->CopyResource(capturedTexture.Get(), desktopTexture.Get());
         
-        // Map the staging texture to read pixel data
+        // Map the staging texture to CPU memory
         D3D11_MAPPED_SUBRESOURCE mappedResource;
-        hr = d3dContext->Map(capturedTexture, 0, D3D11_MAP_READ, 0, &mappedResource);
+        hr = d3d11Context->Map(capturedTexture.Get(), 0, D3D11_MAP_READ, 0, &mappedResource);
         if (FAILED(hr)) {
             std::cerr << "Failed to map texture. Error code: " << hr << std::endl;
             dxgiOutputDuplication->ReleaseFrame();
             return false;
         }
         
-        // Copy frame data
-        frameData.resize(width * height * 4);
-        uint8_t* src = static_cast<uint8_t*>(mappedResource.pData);
+        // Copy the frame data
+        frameData.resize(width * height * 4); // BGRA format (4 bytes per pixel)
         
-        for (int y = 0; y < height; y++) {
-            memcpy(frameData.data() + y * width * 4, src + y * mappedResource.RowPitch, width * 4);
+        const uint8_t* src = static_cast<const uint8_t*>(mappedResource.pData);
+        uint8_t* dst = frameData.data();
+        
+        for (int y = 0; y < height; ++y) {
+            memcpy(dst, src, width * 4);
+            dst += width * 4;
+            src += mappedResource.RowPitch;
         }
         
-        // Unmap and release
-        d3dContext->Unmap(capturedTexture, 0);
+        // Unmap the texture
+        d3d11Context->Unmap(capturedTexture.Get(), 0);
+        
+        // Release the frame
         dxgiOutputDuplication->ReleaseFrame();
         
         return true;
     }
     
-    void cleanup() {
-        if (capturedTexture) {
-            capturedTexture->Release();
-            capturedTexture = nullptr;
-        }
-        if (dxgiOutputDuplication) {
-            dxgiOutputDuplication->Release();
-            dxgiOutputDuplication = nullptr;
-        }
-        if (d3dContext) {
-            d3dContext->Release();
-            d3dContext = nullptr;
-        }
-        if (d3dDevice) {
-            d3dDevice->Release();
-            d3dDevice = nullptr;
-        }
-    }
-    
     int getWidth() const { return width; }
     int getHeight() const { return height; }
-};
-
-// GDI-based screen capture as a fallback method
-class GDIScreenCapture {
+    
+    ID3D11Device* getD3D11Device() const { return d3d11Device.Get(); }
+    
 private:
-    int width = 1920;
-    int height = 1080;
-    HDC hdcScreen = NULL;
-    HDC hdcMemory = NULL;
-    HBITMAP hbmScreen = NULL;
-
-public:
-    GDIScreenCapture() = default;
-    ~GDIScreenCapture() {
-        cleanup();
-    }
-    
-    bool initialize() {
-        // Get screen dimensions
-        width = GetSystemMetrics(SM_CXSCREEN);
-        height = GetSystemMetrics(SM_CYSCREEN);
-        
-        std::cout << "Initializing GDI screen capture (" << width << "x" << height << ")" << std::endl;
-        
-        // Create device contexts
-        hdcScreen = GetDC(NULL);
-        if (!hdcScreen) {
-            std::cerr << "Failed to get screen DC" << std::endl;
-            return false;
-        }
-        
-        hdcMemory = CreateCompatibleDC(hdcScreen);
-        if (!hdcMemory) {
-            std::cerr << "Failed to create compatible DC" << std::endl;
-            cleanup();
-            return false;
-        }
-        
-        // Create compatible bitmap
-        hbmScreen = CreateCompatibleBitmap(hdcScreen, width, height);
-        if (!hbmScreen) {
-            std::cerr << "Failed to create compatible bitmap" << std::endl;
-            cleanup();
-            return false;
-        }
-        
-        // Select bitmap into memory DC
-        SelectObject(hdcMemory, hbmScreen);
-        
-        std::cout << "GDI screen capture initialized: " << width << "x" << height << std::endl;
-        return true;
-    }
-    
-    bool captureFrame(std::vector<uint8_t>& frameData) {
-        // Capture screen to memory DC
-        if (!BitBlt(hdcMemory, 0, 0, width, height, hdcScreen, 0, 0, SRCCOPY)) {
-            std::cerr << "BitBlt failed: " << GetLastError() << std::endl;
-            return false;
-        }
-        
-        // Get bitmap info
-        BITMAP bmpScreen;
-        GetObject(hbmScreen, sizeof(BITMAP), &bmpScreen);
-        
-        // Create bitmap info header
-        BITMAPINFOHEADER bi;
-        bi.biSize = sizeof(BITMAPINFOHEADER);
-        bi.biWidth = width;
-        bi.biHeight = -height; // Negative for top-down
-        bi.biPlanes = 1;
-        bi.biBitCount = 32;
-        bi.biCompression = BI_RGB;
-        bi.biSizeImage = 0;
-        bi.biXPelsPerMeter = 0;
-        bi.biYPelsPerMeter = 0;
-        bi.biClrUsed = 0;
-        bi.biClrImportant = 0;
-        
-        // Resize frame data
-        frameData.resize(width * height * 4);
-        
-        // Get bitmap bits
-        if (!GetDIBits(hdcMemory, hbmScreen, 0, height, frameData.data(), 
-                     (BITMAPINFO*)&bi, DIB_RGB_COLORS)) {
-            std::cerr << "GetDIBits failed: " << GetLastError() << std::endl;
-            return false;
-        }
-        
-        return true;
-    }
-    
     void cleanup() {
-        if (hbmScreen) {
-            DeleteObject(hbmScreen);
-            hbmScreen = NULL;
-        }
-        if (hdcMemory) {
-            DeleteDC(hdcMemory);
-            hdcMemory = NULL;
-        }
-        if (hdcScreen) {
-            ReleaseDC(NULL, hdcScreen);
-            hdcScreen = NULL;
-        }
+        // Resources will be automatically released by ComPtr
     }
-    
-    int getWidth() const { return width; }
-    int getHeight() const { return height; }
 };
 
-// Simple UDP network sender
-class NetworkSender {
-private:
-    SOCKET socket = INVALID_SOCKET;
-    sockaddr_in clientAddr{};
-    int clientAddrLen = sizeof(sockaddr_in);
-    bool initialized = false;
-    const size_t MAX_UDP_PACKET_SIZE = 65000; // Slightly below the theoretical max of 65,507
+// Function pointer types for NVENC API
+typedef NVENCSTATUS (NVENCAPI *PNVENCOPENENCODESESSION)(void* device, uint32_t deviceType, void** encoder);
+typedef NVENCSTATUS (NVENCAPI *PNVENCGETENCODEGUIDCOUNT)(void*, uint32_t*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCGETENCODEGUIDS)(void*, GUID*, uint32_t, uint32_t*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCGETENCODEPRESETCOUNT)(void*, GUID, uint32_t*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCGETENCODEPRESETGUIDS)(void*, GUID, GUID*, uint32_t, uint32_t*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCGETENCODEPRESETCONFIG)(void*, GUID, GUID, NV_ENC_PRESET_CONFIG*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCGETENCODECAPS)(void*, GUID, NV_ENC_CAPS_PARAM*, int*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCINITIALIZEENCODER)(void*, NV_ENC_INITIALIZE_PARAMS*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCCREATEINPUTBUFFER)(void*, NV_ENC_CREATE_INPUT_BUFFER*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCCREATEBITSTREAMBUFFER)(void*, NV_ENC_CREATE_BITSTREAM_BUFFER*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCENCODEPICTURE)(void*, NV_ENC_PIC_PARAMS*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCLOCKBITSTREAM)(void*, NV_ENC_LOCK_BITSTREAM*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCUNLOCKBITSTREAM)(void*, NV_ENC_OUTPUT_PTR);
+typedef NVENCSTATUS (NVENCAPI *PNVENCMAPINPUTRESOURCE)(void*, NV_ENC_MAP_INPUT_RESOURCE*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCUNMAPINPUTRESOURCE)(void*, NV_ENC_INPUT_PTR);
+typedef NVENCSTATUS (NVENCAPI *PNVENCDESTROYINPUTBUFFER)(void*, NV_ENC_INPUT_PTR);
+typedef NVENCSTATUS (NVENCAPI *PNVENCDESTROYBITSTREAMBUFFER)(void*, NV_ENC_OUTPUT_PTR);
+typedef NVENCSTATUS (NVENCAPI *PNVENCINVALIDATEREFFRAMES)(void*, uint64_t);
+typedef NVENCSTATUS (NVENCAPI *PNVENCREGISTERGPURESOURCE)(void*, NV_ENC_REGISTER_RESOURCE*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCUNREGISTERGPURESOURCE)(void*, NV_ENC_REGISTERED_PTR);
+typedef NVENCSTATUS (NVENCAPI *PNVENCRECONFIGUREENCODER)(void*, NV_ENC_RECONFIGURE_PARAMS*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCDESTROYENCODER)(void*);
+typedef NVENCSTATUS (NVENCAPI *PNVENCOPENENCODESESSIONEX)(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS*, void**);
 
+// Wrapper for NVENC functions
+class NvEncFunctionList {
 public:
-    NetworkSender() = default;
-    ~NetworkSender() {
-        cleanup();
-    }
-    
-    bool initialize(const char* clientIP, int port) {
-        // Initialize Winsock
-        WSADATA wsaData;
-        int result = WSAStartup(MAKEWORD(2, 2), &wsaData);
-        if (result != 0) {
-            std::cerr << "WSAStartup failed: " << result << std::endl;
-            return false;
-        }
-        
-        // Create socket
-        socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (socket == INVALID_SOCKET) {
-            std::cerr << "Error creating socket: " << WSAGetLastError() << std::endl;
-            WSACleanup();
-            return false;
-        }
-        
-        // Set up client address
-        clientAddr.sin_family = AF_INET;
-        clientAddr.sin_port = htons(static_cast<u_short>(port));
-        inet_pton(AF_INET, clientIP, &clientAddr.sin_addr);
-        
-        // Set socket buffer size
-        int bufSize = 1024 * 1024; // 1MB buffer
-        setsockopt(socket, SOL_SOCKET, SO_SNDBUF, (char*)&bufSize, sizeof(bufSize));
-        
-        initialized = true;
-        return true;
-    }
-    
-    bool sendPacket(const std::vector<uint8_t>& data) {
-        if (!initialized || socket == INVALID_SOCKET) {
-            return false;
-        }
-        
-        // If data is small enough, send in one packet
-        if (data.size() <= MAX_UDP_PACKET_SIZE) {
-            int bytesSent = sendto(socket, reinterpret_cast<const char*>(data.data()), 
-                                static_cast<int>(data.size()), 0, 
-                                reinterpret_cast<sockaddr*>(&clientAddr), clientAddrLen);
-                                
-            if (bytesSent == SOCKET_ERROR) {
-                std::cerr << "Send failed: " << WSAGetLastError() << std::endl;
-                return false;
-            }
-            
-            return true;
-        }
-        
-        // For larger data, split into fragments
-        // Simple fragmentation protocol:
-        // First 4 bytes: Total fragments
-        // Next 4 bytes: Fragment index
-        // Next 4 bytes: Original data size
-        // Remaining bytes: Fragment data
-        
-        size_t totalFragments = (data.size() + MAX_UDP_PACKET_SIZE - 1) / MAX_UDP_PACKET_SIZE;
-        const size_t HEADER_SIZE = 12; // 4 bytes each for total fragments, fragment index, and data size
-        const size_t FRAGMENT_PAYLOAD_SIZE = MAX_UDP_PACKET_SIZE - HEADER_SIZE;
-        
-        std::cout << "Fragmenting packet: " << data.size() << " bytes into " << totalFragments << " fragments" << std::endl;
-        
-        for (size_t i = 0; i < totalFragments; i++) {
-            // Calculate fragment size
-            size_t offset = i * FRAGMENT_PAYLOAD_SIZE;
-            size_t fragmentSize = std::min(FRAGMENT_PAYLOAD_SIZE, data.size() - offset);
-            
-            // Create fragment with header
-            std::vector<uint8_t> fragment(HEADER_SIZE + fragmentSize);
-            
-            // Add header information
-            uint32_t* header = reinterpret_cast<uint32_t*>(fragment.data());
-            header[0] = static_cast<uint32_t>(totalFragments);
-            header[1] = static_cast<uint32_t>(i);
-            header[2] = static_cast<uint32_t>(data.size());
-            
-            // Copy data segment
-            memcpy(fragment.data() + HEADER_SIZE, data.data() + offset, fragmentSize);
-            
-            // Send fragment
-            int bytesSent = sendto(socket, reinterpret_cast<const char*>(fragment.data()), 
-                                  static_cast<int>(fragment.size()), 0, 
-                                  reinterpret_cast<sockaddr*>(&clientAddr), clientAddrLen);
-                                  
-            if (bytesSent == SOCKET_ERROR) {
-                std::cerr << "Send fragment " << i << " failed: " << WSAGetLastError() << std::endl;
-                return false;
-            }
-            
-            // Small delay between fragments to avoid overwhelming the network
-            if (totalFragments > 1) {
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
-            }
-        }
-        
-        return true;
-    }
-    
-    void cleanup() {
-        if (socket != INVALID_SOCKET) {
-            closesocket(socket);
-            socket = INVALID_SOCKET;
-        }
-        WSACleanup();
-        initialized = false;
-    }
+    PNVENCOPENENCODESESSION nvEncOpenEncodeSession = nullptr;
+    PNVENCGETENCODEGUIDCOUNT nvEncGetEncodeGUIDCount = nullptr;
+    PNVENCGETENCODEGUIDS nvEncGetEncodeGUIDs = nullptr;
+    PNVENCGETENCODEPRESETCOUNT nvEncGetEncodePresetCount = nullptr;
+    PNVENCGETENCODEPRESETGUIDS nvEncGetEncodePresetGUIDs = nullptr;
+    PNVENCGETENCODEPRESETCONFIG nvEncGetEncodePresetConfig = nullptr;
+    PNVENCGETENCODECAPS nvEncGetEncodeCaps = nullptr;
+    PNVENCINITIALIZEENCODER nvEncInitializeEncoder = nullptr;
+    PNVENCCREATEINPUTBUFFER nvEncCreateInputBuffer = nullptr;
+    PNVENCCREATEBITSTREAMBUFFER nvEncCreateBitstreamBuffer = nullptr;
+    PNVENCENCODEPICTURE nvEncEncodePicture = nullptr;
+    PNVENCLOCKBITSTREAM nvEncLockBitstream = nullptr;
+    PNVENCUNLOCKBITSTREAM nvEncUnlockBitstream = nullptr;
+    PNVENCMAPINPUTRESOURCE nvEncMapInputResource = nullptr;
+    PNVENCUNMAPINPUTRESOURCE nvEncUnmapInputResource = nullptr;
+    PNVENCDESTROYINPUTBUFFER nvEncDestroyInputBuffer = nullptr;
+    PNVENCDESTROYBITSTREAMBUFFER nvEncDestroyBitstreamBuffer = nullptr;
+    PNVENCINVALIDATEREFFRAMES nvEncInvalidateRefFrames = nullptr;
+    PNVENCREGISTERGPURESOURCE nvEncRegisterResource = nullptr;
+    PNVENCUNREGISTERGPURESOURCE nvEncUnregisterResource = nullptr;
+    PNVENCRECONFIGUREENCODER nvEncReconfigureEncoder = nullptr;
+    PNVENCDESTROYENCODER nvEncDestroyEncoder = nullptr;
+    PNVENCOPENENCODESESSIONEX nvEncOpenEncodeSessionEx = nullptr;
 };
 
-// Placeholder for NVENC implementation
-// In a real implementation, this would use the NVIDIA Video Codec SDK
-class VideoEncoder {
+// NVENC encoder class
+class NVENCEncoder {
 private:
-    int width = 0;
-    int height = 0;
-    int encodeWidth = 1280;  // Fixed encoding width
-    int encodeHeight = 720;  // Fixed encoding height
+    void* encoder = nullptr;
+    NvEncFunctionList nvenc;
+    HMODULE nvEncLib = nullptr;
     
-    // NVENC-specific members
-    NV_ENC_INITIALIZE_PARAMS initializeParams = {0};
-    NV_ENC_CONFIG encodeConfig = {0};
-    NV_ENC_CREATE_INPUT_BUFFER createInputBuffer = {0}; // Store this for later reference
-    void* encoder = nullptr;            // NV_ENC_INPUT_PTR in actual implementation
-    CUcontext cuContext = nullptr;      // CUDA context
-    CUdevice cuDevice = 0;              // CUDA device
-    NV_ENCODE_API_FUNCTION_LIST nvenc;  // Function pointers to NVENC API
+    // D3D11 resources
+    ComPtr<ID3D11Device> d3d11Device;
+    ComPtr<ID3D11DeviceContext> d3d11Context;
     
-    // Input/output buffers
-    std::vector<void*> inputBuffers;
-    std::vector<NV_ENC_REGISTERED_PTR> registeredResources;
-    std::vector<NV_ENC_INPUT_PTR> encoderInputBuffers;
-    std::vector<NV_ENC_OUTPUT_PTR> encoderOutputBuffers;
+    // NVENC resources
+    NV_ENC_INITIALIZE_PARAMS initializeParams = {NV_ENC_INITIALIZE_PARAMS_VER};
+    NV_ENC_CONFIG encodeConfig = {NV_ENC_CONFIG_VER};
+    
+    // Input and output buffers
+    struct EncoderBuffer {
+        void* inputBuffer = nullptr;
+        void* bitstreamBuffer = nullptr;
+        ComPtr<ID3D11Texture2D> texture;
+        void* registeredResource = nullptr;
+    };
+    
+    std::vector<EncoderBuffer> encoderBuffers;
     int currentBufferIndex = 0;
     
+    int width = 0;
+    int height = 0;
+    int encodeWidth = 0;
+    int encodeHeight = 0;
+    bool initialized = false;
+    
 public:
-    VideoEncoder() = default;
-    ~VideoEncoder() {
+    NVENCEncoder() = default;
+    ~NVENCEncoder() {
         cleanup();
     }
     
-    void cleanup() {
-        // Clean up NVENC resources
-        if (encoder) {
-            // Destroy encoder resources
-            for (auto& resource : encoderOutputBuffers) {
-                if (resource) {
-                    nvenc.nvEncDestroyBitstreamBuffer(encoder, resource);
-                }
-            }
-            
-            for (auto& resource : encoderInputBuffers) {
-                if (resource) {
-                    nvenc.nvEncDestroyInputBuffer(encoder, resource);
-                }
-            }
-            
-            nvenc.nvEncDestroyEncoder(encoder);
-            encoder = nullptr;
-        }
-        
-        // Clean up CUDA resources
-        for (auto& resource : registeredResources) {
-            if (resource) {
-                // cuMemFree would go here
-            }
-        }
-        
-        // Free CUDA context
-        if (cuContext) {
-            cuCtxDestroy(cuContext);
-            cuContext = nullptr;
-        }
-    }
-    
-    bool initialize(int width, int height) {
+    bool initialize(int width, int height, ID3D11Device* d3d11Device) {
         this->width = width;
         this->height = height;
+        this->d3d11Device = d3d11Device;
+        d3d11Device->GetImmediateContext(&d3d11Context);
         
-        std::cout << "Initializing NVENC encoder (" << width << "x" << height << ")" << std::endl;
+        // For best performance while maintaining quality, choose resolution divisible by 16
+        encodeWidth = (width + 15) / 16 * 16;
+        encodeHeight = (height + 15) / 16 * 16;
         
-        // Use 854x480 (480p) for encoding to reduce memory usage
-        int encodeWidth = 854;
-        int encodeHeight = 480;
-        std::cout << "Setting fixed encode resolution to " << encodeWidth << "x" << encodeHeight << " for minimal memory usage" << std::endl;
+        std::cout << "Initializing NVENC encoder with resolution " << width << "x" << height << std::endl;
+        std::cout << "Aligned encode dimensions: " << encodeWidth << "x" << encodeHeight << std::endl;
         
-        // 1. Initialize CUDA and create a CUDA context
-        std::cout << "Initializing CUDA..." << std::endl;
-        CUresult cuResult = cuInit(0);
-        if (cuResult != CUDA_SUCCESS) {
-            std::cerr << "Failed to initialize CUDA: " << cuResult << std::endl;
-            return false;
-        }
-        std::cout << "CUDA initialized successfully" << std::endl;
-        
-        std::cout << "Getting CUDA device..." << std::endl;
-        cuResult = cuDeviceGet(&cuDevice, 0);
-        if (cuResult != CUDA_SUCCESS) {
-            std::cerr << "Failed to get CUDA device: " << cuResult << std::endl;
+        // Load NVENC API
+        if (!loadNvEncApi()) {
+            std::cerr << "Failed to load NVENC API" << std::endl;
             return false;
         }
         
-        // Get and display device name
-        char deviceName[128];
-        cuDeviceGetName(deviceName, sizeof(deviceName), cuDevice);
-        std::cout << "CUDA device found: " << deviceName << std::endl;
+        // Open an encoding session
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS openParams = {NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER};
+        openParams.device = d3d11Device;
+        openParams.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
+        openParams.apiVersion = NVENCAPI_VERSION;
         
-        std::cout << "Creating CUDA context..." << std::endl;
-        cuResult = cuCtxCreate(&cuContext, 0, cuDevice);
-        if (cuResult != CUDA_SUCCESS) {
-            std::cerr << "Failed to create CUDA context: " << cuResult << std::endl;
-            return false;
-        }
-        std::cout << "CUDA context created successfully" << std::endl;
-        
-        // 2. Load the NVENC library and get function pointers
-        std::cout << "Loading NVENC API..." << std::endl;
-        nvenc.version = NV_ENCODE_API_FUNCTION_LIST_VER;
-        NVENCSTATUS nvStatus = NvEncodeAPICreateInstance(&nvenc);
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to create NVENC API instance: " << nvStatus << std::endl;
-            return false;
-        }
-        std::cout << "NVENC API loaded successfully" << std::endl;
-        
-        // 3. Open an encoding session
-        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS encodeSessionParams = {0};
-        encodeSessionParams.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
-        encodeSessionParams.apiVersion = NVENCAPI_VERSION;
-        encodeSessionParams.device = cuContext;
-        encodeSessionParams.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
-        
-        nvStatus = nvenc.nvEncOpenEncodeSessionEx(&encodeSessionParams, &encoder);
+        NVENCSTATUS nvStatus = nvenc.nvEncOpenEncodeSessionEx(&openParams, &encoder);
         if (nvStatus != NV_ENC_SUCCESS) {
             std::cerr << "Failed to open NVENC encode session: " << nvStatus << std::endl;
             return false;
         }
-        std::cout << "NVENC encode session opened successfully. Encoder handle: " << encoder << std::endl;
         
-        // 4. Set encoding parameters
-        // Initialize params and config structures
-        initializeParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
-        encodeConfig.version = NV_ENC_CONFIG_VER;
-        initializeParams.encodeConfig = &encodeConfig;
-        
-        std::cout << "Structure versions - initializeParams: " << initializeParams.version 
-                  << ", encodeConfig: " << encodeConfig.version << std::endl;
-        
-        // Ensure dimensions are properly aligned for NVENC
-        // Width must be at least divisible by 4, height by 2, but 16x16 is recommended
-        int alignedWidth = ((encodeWidth + 15) / 16) * 16;   // Make sure it's divisible by 16
-        int alignedHeight = ((encodeHeight + 15) / 16) * 16; // Make sure it's divisible by 16
-        
-        std::cout << "Original capture dimensions: " << width << "x" << height << std::endl;
-        std::cout << "Encoding at: " << encodeWidth << "x" << encodeHeight << std::endl;
-        std::cout << "Aligned dimensions: " << alignedWidth << "x" << alignedHeight << std::endl;
-        
-        // Set encoding dimensions
-        initializeParams.encodeWidth = alignedWidth;
-        initializeParams.encodeHeight = alignedHeight;
-        initializeParams.darWidth = encodeWidth;    // Display aspect ratio uses original dimensions
-        initializeParams.darHeight = encodeHeight;
-        
-        // REQUIRED: Set maximum encode dimensions to prevent over-allocation
-        initializeParams.maxEncodeWidth = alignedWidth;
-        initializeParams.maxEncodeHeight = alignedHeight;
-        
-        std::cout << "Aligned dimensions: " << alignedWidth << "x" << alignedHeight 
-                  << " (original: " << width << "x" << height << ")" << std::endl;
-        
-        // Set frame rate
-        initializeParams.frameRateNum = 60;
-        initializeParams.frameRateDen = 1;
-        initializeParams.enablePTD = 1;
-        initializeParams.reportSliceOffsets = 0;
-        initializeParams.enableSubFrameWrite = 0;
-        
-        // These lines were previously removed but are critical to prevent memory over-allocation
-        initializeParams.maxEncodeWidth = alignedWidth;
-        initializeParams.maxEncodeHeight = alignedHeight;
-        
-        // Basic H.264 configuration
-        initializeParams.encodeGUID = NV_ENC_CODEC_H264_GUID;
-        
-        std::cout << "Encode dimensions: " << width << "x" << height << std::endl;
-        std::cout << "Checking encoder handle before preset config: " << encoder << std::endl;
-        
-        // Use a preset to get basic configuration first
-        NV_ENC_PRESET_CONFIG presetConfig = {0};
-        presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
-        presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
-        
-        std::cout << "Preset config versions - presetConfig: " << presetConfig.version 
-                  << ", presetCfg: " << presetConfig.presetCfg.version << std::endl;
-        
-        std::cout << "Calling nvEncGetEncodePresetConfigEx with ULTRA_LOW_LATENCY tuning..." << std::endl;
-        
-        // Use the newer API with tuning info for P1 preset
-        NV_ENC_TUNING_INFO tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
-        nvStatus = nvenc.nvEncGetEncodePresetConfigEx(encoder, 
-                                                     NV_ENC_CODEC_H264_GUID,
-                                                     NV_ENC_PRESET_P1_GUID,
-                                                     tuningInfo,
-                                                     &presetConfig);
-        std::cout << "nvEncGetEncodePresetConfigEx returned status: " << nvStatus << std::endl;
-        
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to get P1 preset config with ULTRA_LOW_LATENCY: " << nvStatus << std::endl;
-            
-            // Try with LOW_LATENCY tuning instead
-            std::cout << "Trying with LOW_LATENCY tuning..." << std::endl;
-            tuningInfo = NV_ENC_TUNING_INFO_LOW_LATENCY;
-            
-            memset(&presetConfig, 0, sizeof(presetConfig));
-            presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
-            presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
-            
-            nvStatus = nvenc.nvEncGetEncodePresetConfigEx(encoder, 
-                                                         NV_ENC_CODEC_H264_GUID,
-                                                         NV_ENC_PRESET_P1_GUID,
-                                                         tuningInfo,
-                                                         &presetConfig);
-            std::cout << "LOW_LATENCY tuning returned status: " << nvStatus << std::endl;
-        }
-        
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to get P1 preset config with both tuning modes: " << nvStatus << std::endl;
-            
-            // Fallback to enumerating supported presets
-            std::cout << "Attempting to enumerate supported presets..." << std::endl;
-            uint32_t encodePresetCount = 0;
-            nvStatus = nvenc.nvEncGetEncodePresetCount(encoder, NV_ENC_CODEC_H264_GUID, &encodePresetCount);
-            std::cout << "Preset count query returned: " << nvStatus << ", count: " << encodePresetCount << std::endl;
-            
-            if (nvStatus == NV_ENC_SUCCESS && encodePresetCount > 0) {
-                std::vector<GUID> presetGUIDs(encodePresetCount);
-                uint32_t actualPresetCount = 0;
-                nvStatus = nvenc.nvEncGetEncodePresetGUIDs(encoder, NV_ENC_CODEC_H264_GUID, 
-                                                          presetGUIDs.data(), encodePresetCount, &actualPresetCount);
-                
-                if (nvStatus == NV_ENC_SUCCESS && actualPresetCount > 0) {
-                    std::cout << "Trying first available preset with tuning info..." << std::endl;
-                    
-                    // Reset the preset config structure completely
-                    memset(&presetConfig, 0, sizeof(presetConfig));
-                    presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
-                    presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
-                    
-                    // Try the first preset with ULTRA_LOW_LATENCY tuning
-                    nvStatus = nvenc.nvEncGetEncodePresetConfigEx(encoder, 
-                                                                 NV_ENC_CODEC_H264_GUID,
-                                                                 presetGUIDs[0],
-                                                                 NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-                                                                 &presetConfig);
-                    std::cout << "First preset config returned: " << nvStatus << std::endl;
-                    
-                    if (nvStatus != NV_ENC_SUCCESS) {
-                        // Try with LOW_LATENCY instead
-                        memset(&presetConfig, 0, sizeof(presetConfig));
-                        presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
-                        presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
-                        
-                        nvStatus = nvenc.nvEncGetEncodePresetConfigEx(encoder, 
-                                                                     NV_ENC_CODEC_H264_GUID,
-                                                                     presetGUIDs[0],
-                                                                     NV_ENC_TUNING_INFO_LOW_LATENCY,
-                                                                     &presetConfig);
-                        std::cout << "First preset with LOW_LATENCY returned: " << nvStatus << std::endl;
-                    }
-                }
-            }
-        }
-        
-        if (nvStatus == NV_ENC_SUCCESS) {
-            // Successfully got preset configuration
-            memcpy(&encodeConfig, &presetConfig.presetCfg, sizeof(encodeConfig));
-            std::cout << "Using preset configuration successfully with tuning info" << std::endl;
-        } else {
-            // Final fallback - use manual configuration without presets
-            std::cout << "All preset attempts failed, using manual configuration..." << std::endl;
-            memset(&encodeConfig, 0, sizeof(encodeConfig));
-            encodeConfig.version = NV_ENC_CONFIG_VER;
-            
-            // Set basic H.264 configuration manually
-            encodeConfig.profileGUID = NV_ENC_H264_PROFILE_MAIN_GUID;
-            encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-            encodeConfig.rcParams.averageBitRate = 5000000;
-            encodeConfig.rcParams.maxBitRate = 5000000;
-            encodeConfig.rcParams.vbvBufferSize = 5000000 / 60;
-            encodeConfig.rcParams.vbvInitialDelay = 5000000 / 60;
-            encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
-            encodeConfig.frameIntervalP = 1;
-            
-            // H.264 specific settings
-            encodeConfig.encodeCodecConfig.h264Config.sliceMode = 0; // Default slice mode
-            encodeConfig.encodeCodecConfig.h264Config.sliceModeData = 0;
-            encodeConfig.encodeCodecConfig.h264Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-            
-            nvStatus = NV_ENC_SUCCESS; // Reset status for manual config
-            std::cout << "Manual configuration set up" << std::endl;
-        }
-        
-        // Customize encoding parameters for ultra-low latency streaming
-        std::cout << "Applying ultra-minimal memory usage settings..." << std::endl;
-        
-        // Use CBR with very low bitrate to minimize memory usage
-        encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        encodeConfig.rcParams.averageBitRate = 1000000; // 1 Mbps
-        encodeConfig.rcParams.maxBitRate = 1000000;     // 1 Mbps max
-        
-        // Use minimal VBV buffer size
-        encodeConfig.rcParams.vbvBufferSize = 1000000 / 30;  // 33KB buffer (1 frame)
-        encodeConfig.rcParams.vbvInitialDelay = 1000000 / 60; // Half buffer size
-        
-        // Set GOP structure for low latency
-        encodeConfig.gopLength = 15; // 0.5 second at 30fps
-        encodeConfig.frameIntervalP = 1; // No B-frames, only I and P frames
-        
-        // Configure H.264 specific settings for memory efficiency
-        encodeConfig.encodeCodecConfig.h264Config.sliceMode = 0; // Default slice mode
-        encodeConfig.encodeCodecConfig.h264Config.sliceModeData = 0;
-        encodeConfig.encodeCodecConfig.h264Config.separateColourPlaneFlag = 0;
-        encodeConfig.encodeCodecConfig.h264Config.disableDeblockingFilterIDC = 1; // Disable deblocking filter to save memory
-        encodeConfig.encodeCodecConfig.h264Config.spsId = 0;
-        encodeConfig.encodeCodecConfig.h264Config.ppsId = 0;
-        encodeConfig.encodeCodecConfig.h264Config.idrPeriod = 15; // Match GOP length
-        encodeConfig.encodeCodecConfig.h264Config.repeatSPSPPS = 1; // Repeat headers for streaming
-        encodeConfig.encodeCodecConfig.h264Config.maxNumRefFrames = 1; // Absolute minimum reference frames
-        
-        // Set profile to baseline to minimize memory requirements
-        encodeConfig.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID;
-        
-        // Disable advanced features that use more memory
-        encodeConfig.rcParams.enableAQ = 0; // Disable adaptive quantization
-        encodeConfig.rcParams.enableMinQP = 0;
-        encodeConfig.rcParams.enableMaxQP = 0;
-        encodeConfig.rcParams.enableInitialRCQP = 0;
-        
-        // Ensure we're using exactly the right dimensions before initializing
-        initializeParams = {0};
-        initializeParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
-        initializeParams.encodeGUID = NV_ENC_CODEC_H264_GUID;
-        initializeParams.presetGUID = NV_ENC_PRESET_P1_GUID;
-        initializeParams.encodeWidth = alignedWidth;
-        initializeParams.encodeHeight = alignedHeight;
-        initializeParams.maxEncodeWidth = alignedWidth;    // CRITICAL for memory management
-        initializeParams.maxEncodeHeight = alignedHeight;  // CRITICAL for memory management
-        initializeParams.darWidth = encodeWidth;
-        initializeParams.darHeight = encodeHeight;
-        initializeParams.frameRateNum = 30;  // Reduced to 30fps to minimize memory requirements
-        initializeParams.frameRateDen = 1;
-        initializeParams.enablePTD = 1;                   // Important for proper timestamping
-        initializeParams.reportSliceOffsets = 0;
-        initializeParams.enableSubFrameWrite = 0;
-        initializeParams.enableOutputInVidmem = 0;
-        initializeParams.enableMEOnlyMode = 0;
-        initializeParams.encodeConfig = &encodeConfig;    // CRITICAL: don't forget this pointer
-        
-        // Log detailed parameters for debugging
-        std::cout << "About to initialize NVENC encoder with:" << std::endl;
-        std::cout << "- Resolution: " << initializeParams.encodeWidth << "x" << initializeParams.encodeHeight << std::endl;
-        std::cout << "- Max resolution: " << initializeParams.maxEncodeWidth << "x" << initializeParams.maxEncodeHeight << std::endl;
-        std::cout << "- Bitrate: " << encodeConfig.rcParams.averageBitRate << std::endl;
-        std::cout << "- Rate control: " << encodeConfig.rcParams.rateControlMode << std::endl;
-        std::cout << "- Buffer size: " << encodeConfig.rcParams.vbvBufferSize << std::endl;
-        std::cout << "- Encoder handle: " << encoder << std::endl;
-        
-        nvStatus = nvenc.nvEncInitializeEncoder(encoder, &initializeParams);
-        std::cout << "nvEncInitializeEncoder returned status: " << nvStatus << std::endl;
-        
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to initialize encoder with standard settings: " << nvStatus << std::endl;
-            
-            // Try with minimal profile settings
-            std::cout << "Trying fallback with minimal profile settings..." << std::endl;
-            
-            // Reset encoder configuration
-            memset(&encodeConfig, 0, sizeof(encodeConfig));
-            encodeConfig.version = NV_ENC_CONFIG_VER;
-            
-            // Use baseline profile for H.264 with minimal features
-            encodeConfig.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID;
-            encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-            encodeConfig.rcParams.averageBitRate = 1000000; // 1 Mbps
-            encodeConfig.rcParams.maxBitRate = 1000000;
-            encodeConfig.rcParams.vbvBufferSize = 1000000 / 30; // 33.3KB
-            encodeConfig.rcParams.vbvInitialDelay = 1000000 / 60; // 16.7KB
-            
-            // Minimal GOP structure
-            encodeConfig.gopLength = 30;
-            encodeConfig.frameIntervalP = 1;
-            
-            // Minimal H.264 specific settings
-            encodeConfig.encodeCodecConfig.h264Config.idrPeriod = 30;
-            encodeConfig.encodeCodecConfig.h264Config.maxNumRefFrames = 1;
-            
-            // Further reduce resolution to 720p for fallback
-            int fallbackWidth = 1280;
-            int fallbackHeight = 720;
-            
-            // Ensure divisible by 16
-            fallbackWidth = (fallbackWidth / 16) * 16;
-            fallbackHeight = (fallbackHeight / 16) * 16;
-            
-            std::cout << "Fallback using reduced resolution: " << fallbackWidth << "x" << fallbackHeight << std::endl;
-            
-            // CRITICAL: Reset all initialization params properly
-            memset(&initializeParams, 0, sizeof(initializeParams));
-            initializeParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
-            initializeParams.encodeGUID = NV_ENC_CODEC_H264_GUID;
-            initializeParams.presetGUID = NV_ENC_PRESET_P1_GUID;
-            initializeParams.encodeWidth = fallbackWidth;
-            initializeParams.encodeHeight = fallbackHeight;
-            initializeParams.maxEncodeWidth = fallbackWidth;    // CRITICAL
-            initializeParams.maxEncodeHeight = fallbackHeight;  // CRITICAL
-            initializeParams.darWidth = fallbackWidth;
-            initializeParams.darHeight = fallbackHeight;
-            initializeParams.frameRateNum = 30;  // Lower framerate for fallback
-            initializeParams.frameRateDen = 1;
-            initializeParams.enablePTD = 1;
-            initializeParams.encodeConfig = &encodeConfig;  // CRITICAL
-            
-            // Log fallback parameters
-            std::cout << "Fallback parameters:" << std::endl;
-            std::cout << "- Resolution: " << initializeParams.encodeWidth << "x" << initializeParams.encodeHeight << std::endl;
-            std::cout << "- Max resolution: " << initializeParams.maxEncodeWidth << "x" << initializeParams.maxEncodeHeight << std::endl;
-            std::cout << "- Bitrate: " << encodeConfig.rcParams.averageBitRate << " bps" << std::endl;
-            
-            // Try initialization again
-            nvStatus = nvenc.nvEncInitializeEncoder(encoder, &initializeParams);
-            std::cout << "Fallback initialization returned status: " << nvStatus << std::endl;
-        }
-        
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to initialize encoder: " << nvStatus << std::endl;
-            
-            // Print detailed error information
-            switch (nvStatus) {
-                case 1: std::cerr << "Error: NV_ENC_ERR_NO_ENCODE_DEVICE - No encode capable devices were detected" << std::endl; break;
-                case 2: std::cerr << "Error: NV_ENC_ERR_UNSUPPORTED_PARAM - Unsupported parameter was passed by the application" << std::endl; break;
-                case 3: std::cerr << "Error: NV_ENC_ERR_LOCK_BUSY - Encoder device busy, probably being used by other clients" << std::endl; break;
-                case 4: std::cerr << "Error: NV_ENC_ERR_INVALID_PTR - One or more invalid pointers were passed by the application" << std::endl; break;
-                case 5: std::cerr << "Error: NV_ENC_ERR_INVALID_EVENT - Invalid event registration/unregistration by application" << std::endl; break;
-                case 6: std::cerr << "Error: NV_ENC_ERR_INVALID_PARAM - One or more invalid parameters were passed by the application" << std::endl; break;
-                case 7: std::cerr << "Error: NV_ENC_ERR_INVALID_CALL - API call was not valid for current state" << std::endl; break;
-                case 8: 
-                    std::cerr << "Error: NV_ENC_ERR_OUT_OF_MEMORY - GPU memory was insufficient for operation" << std::endl;
-                    std::cerr << "       - This can happen if maxEncodeWidth/maxEncodeHeight are not set properly" << std::endl;
-                    std::cerr << "       - It can also happen if another application is using the GPU heavily" << std::endl;
-                    std::cerr << "       - Try lowering resolution further or closing other GPU applications" << std::endl;
-                    break;
-                case 9: std::cerr << "Error: NV_ENC_ERR_ENCODER_NOT_INITIALIZED - Encoder not initialized, need to call NvEncInitializeEncoder() first" << std::endl; break;
-                case 10: std::cerr << "Error: NV_ENC_ERR_UNSUPPORTED_DEVICE - Current GPU device isn't supported by NVENC" << std::endl; break;
-                default: std::cerr << "Error: Unknown NVENC error code: " << nvStatus << std::endl; break;
-            }
-            
-            // Print current encoder parameters for debugging
-            std::cout << "Debugging encoder parameters:" << std::endl;
-            std::cout << "- Encode dimensions: " << initializeParams.encodeWidth << "x" << initializeParams.encodeHeight << std::endl;
-            std::cout << "- Max dimensions: " << initializeParams.maxEncodeWidth << "x" << initializeParams.maxEncodeHeight << std::endl;
-            std::cout << "- Frame rate: " << initializeParams.frameRateNum << "/" << initializeParams.frameRateDen << std::endl;
-            std::cout << "- Rate control mode: " << encodeConfig.rcParams.rateControlMode << std::endl;
-            std::cout << "- Bitrate: " << encodeConfig.rcParams.averageBitRate << " bps" << std::endl;
-            std::cout << "- VBV buffer size: " << encodeConfig.rcParams.vbvBufferSize << " bytes" << std::endl;
-            
+        // Initialize encoder for low latency
+        if (!configureEncoderForLowLatency()) {
+            std::cerr << "Failed to configure encoder" << std::endl;
             return false;
         }
         
-        // 5. Create input/output buffers
-        // Allocate input buffers for frames
-        NV_ENC_CREATE_BITSTREAM_BUFFER createBitstreamBuffer = {0};
-        createBitstreamBuffer.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-        
-        // Initialize our member variable
-        this->createInputBuffer = {0};
-        this->createInputBuffer.version = NV_ENC_CREATE_INPUT_BUFFER_VER;
-        this->createInputBuffer.width = alignedWidth;   // Use aligned dimensions for 720p
-        this->createInputBuffer.height = alignedHeight;
-        this->createInputBuffer.memoryHeap = NV_ENC_MEMORY_HEAP_SYSMEM_CACHED;
-        
-        // Use ARGB for better compatibility with the BGRA byte order of captured frames
-        // ABGR (A-B-G-R) = (0x000000FF, 0x0000FF00, 0x00FF0000, 0xFF000000) in memory
-        // BGRA in memory = (B-G-R-A) which is compatible with ABGR format for NVENC
-        this->createInputBuffer.bufferFmt = NV_ENC_BUFFER_FORMAT_ABGR; // Matches BGRA input
-        
-        // Create only 1 buffer to minimize memory usage
-        int i = 0;
-        std::cout << "Creating single input/output buffer to minimize memory usage" << std::endl;
-        nvStatus = nvenc.nvEncCreateInputBuffer(encoder, &this->createInputBuffer);
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to create input buffer: " << nvStatus << std::endl;
+        // Create input and output buffers
+        if (!createBuffers()) {
+            std::cerr << "Failed to create encoder buffers" << std::endl;
             return false;
         }
-        encoderInputBuffers.push_back(this->createInputBuffer.inputBuffer);
         
-        nvStatus = nvenc.nvEncCreateBitstreamBuffer(encoder, &createBitstreamBuffer);
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to create bitstream buffer: " << nvStatus << std::endl;
-            return false;
-        }
-        encoderOutputBuffers.push_back(createBitstreamBuffer.bitstreamBuffer);
-        
+        initialized = true;
         std::cout << "NVENC encoder initialized successfully" << std::endl;
         return true;
     }
     
-    bool isUsingRealNvenc() const {
-        // Check if we have a successful NVENC initialization
-        return nvenc.nvEncOpenEncodeSessionEx != nullptr && encoder != nullptr;
-    }
-    
     bool encodeFrame(const std::vector<uint8_t>& rawFrame, std::vector<uint8_t>& encodedFrame) {
-        if (!encoder || encoderInputBuffers.empty() || encoderOutputBuffers.empty()) {
+        if (!initialized || encoderBuffers.empty()) {
             std::cerr << "Encoder not properly initialized" << std::endl;
             return false;
         }
         
         // Use current buffer in ring buffer
-        NV_ENC_INPUT_PTR inputBuffer = encoderInputBuffers[currentBufferIndex];
-        NV_ENC_OUTPUT_PTR outputBuffer = encoderOutputBuffers[currentBufferIndex];
+        auto& buffer = encoderBuffers[currentBufferIndex];
         
-        // 1. Map input buffer for writing
-        NV_ENC_LOCK_INPUT_BUFFER lockInputParams = {0};
-        lockInputParams.version = NV_ENC_LOCK_INPUT_BUFFER_VER;
-        lockInputParams.inputBuffer = inputBuffer;
-        
-        NVENCSTATUS nvStatus = nvenc.nvEncLockInputBuffer(encoder, &lockInputParams);
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to lock input buffer: " << nvStatus << std::endl;
+        // Upload frame data to the texture
+        if (!uploadFrameData(buffer, rawFrame)) {
+            std::cerr << "Failed to upload frame data" << std::endl;
             return false;
         }
         
-        // 2. Copy frame data to input buffer
-        uint8_t* pInputBuffer = static_cast<uint8_t*>(lockInputParams.bufferDataPtr);
-        int inputPitch = lockInputParams.pitch;
+        // Map registered resource to input buffer
+        NV_ENC_MAP_INPUT_RESOURCE mapParams = {NV_ENC_MAP_INPUT_RESOURCE_VER};
+        mapParams.registeredResource = buffer.registeredResource;
         
-        // Scale from original resolution to encoding resolution (1280x720)
-        // Simple nearest-neighbor scaling for now
-        float scaleX = static_cast<float>(width) / encodeWidth;
-        float scaleY = static_cast<float>(height) / encodeHeight;
-        
-        for (int y = 0; y < encodeHeight; y++) {
-            for (int x = 0; x < encodeWidth; x++) {
-                // Calculate source coordinates
-                int srcX = static_cast<int>(x * scaleX);
-                int srcY = static_cast<int>(y * scaleY);
-                
-                // Ensure bounds checking
-                srcX = std::min(srcX, width - 1);
-                srcY = std::min(srcY, height - 1);
-                
-                // Copy the pixel
-                int srcOffset = (srcY * width + srcX) * 4;
-                int dstOffset = y * inputPitch + x * 4;
-                
-                // Copy BGRA pixel
-                pInputBuffer[dstOffset + 0] = rawFrame[srcOffset + 0];  // B
-                pInputBuffer[dstOffset + 1] = rawFrame[srcOffset + 1];  // G
-                pInputBuffer[dstOffset + 2] = rawFrame[srcOffset + 2];  // R
-                pInputBuffer[dstOffset + 3] = rawFrame[srcOffset + 3];  // A
-            }
-        }
-        
-        // Unlock input buffer
-        nvStatus = nvenc.nvEncUnlockInputBuffer(encoder, inputBuffer);
+        NVENCSTATUS nvStatus = nvenc.nvEncMapInputResource(encoder, &mapParams);
         if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to unlock input buffer: " << nvStatus << std::endl;
+            std::cerr << "Failed to map input resource: " << nvStatus << std::endl;
             return false;
         }
         
-        // 3. Encode frame
-        NV_ENC_PIC_PARAMS picParams = {0};
-        picParams.version = NV_ENC_PIC_PARAMS_VER;
-        picParams.inputBuffer = inputBuffer;
-        picParams.bufferFmt = this->createInputBuffer.bufferFmt; // Reference the member variable
-        picParams.inputWidth = encodeWidth;  // Use the encoding width (1280)
-        picParams.inputHeight = encodeHeight; // Use the encoding height (720)
-        picParams.outputBitstream = outputBuffer;
+        // Encode the frame
+        NV_ENC_PIC_PARAMS picParams = {NV_ENC_PIC_PARAMS_VER};
+        picParams.inputBuffer = mapParams.mappedResource;
+        picParams.bufferFmt = NV_ENC_BUFFER_FORMAT_ABGR;
+        picParams.inputWidth = encodeWidth;
+        picParams.inputHeight = encodeHeight;
+        picParams.outputBitstream = buffer.bitstreamBuffer;
         picParams.completionEvent = nullptr;
-        picParams.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+        
+        // Set frame type as needed
+        static int frameCount = 0;
+        if (frameCount++ % 60 == 0) {
+            // Force an IDR frame every 60 frames for better stream resilience
+            picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
+        }
         
         nvStatus = nvenc.nvEncEncodePicture(encoder, &picParams);
         if (nvStatus != NV_ENC_SUCCESS) {
             std::cerr << "Failed to encode picture: " << nvStatus << std::endl;
+            nvenc.nvEncUnmapInputResource(encoder, mapParams.mappedResource);
             return false;
         }
         
-        // 4. Lock bitstream buffer to retrieve encoded data
-        NV_ENC_LOCK_BITSTREAM lockBitstreamParams = {0};
-        lockBitstreamParams.version = NV_ENC_LOCK_BITSTREAM_VER;
-        lockBitstreamParams.outputBitstream = outputBuffer;
+        // Unmap input resource
+        nvenc.nvEncUnmapInputResource(encoder, mapParams.mappedResource);
         
-        nvStatus = nvenc.nvEncLockBitstream(encoder, &lockBitstreamParams);
+        // Lock the bitstream to get the encoded data
+        NV_ENC_LOCK_BITSTREAM lockParams = {NV_ENC_LOCK_BITSTREAM_VER};
+        lockParams.outputBitstream = buffer.bitstreamBuffer;
+        lockParams.doNotWait = false;
+        
+        nvStatus = nvenc.nvEncLockBitstream(encoder, &lockParams);
         if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to lock bitstream buffer: " << nvStatus << std::endl;
+            std::cerr << "Failed to lock bitstream: " << nvStatus << std::endl;
             return false;
         }
         
-        // 5. Copy encoded data to output vector
-        encodedFrame.resize(lockBitstreamParams.bitstreamSizeInBytes);
-        memcpy(encodedFrame.data(), lockBitstreamParams.bitstreamBufferPtr, lockBitstreamParams.bitstreamSizeInBytes);
+        // Copy the encoded data
+        encodedFrame.resize(lockParams.bitstreamSizeInBytes);
+        memcpy(encodedFrame.data(), lockParams.bitstreamBufferPtr, lockParams.bitstreamSizeInBytes);
         
-        // Unlock bitstream buffer
-        nvStatus = nvenc.nvEncUnlockBitstream(encoder, outputBuffer);
+        // Unlock the bitstream
+        nvStatus = nvenc.nvEncUnlockBitstream(encoder, buffer.bitstreamBuffer);
         if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to unlock bitstream buffer: " << nvStatus << std::endl;
+            std::cerr << "Failed to unlock bitstream: " << nvStatus << std::endl;
             return false;
         }
         
-        // Update buffer index for next frame
-        currentBufferIndex = (currentBufferIndex + 1) % encoderInputBuffers.size();
+        // Move to the next buffer
+        currentBufferIndex = (currentBufferIndex + 1) % encoderBuffers.size();
         
         return true;
+    }
+    
+private:
+    bool loadNvEncApi() {
+        // Load NVENC library
+        nvEncLib = LoadLibraryA("nvEncodeAPI64.dll");
+        if (!nvEncLib) {
+            std::cerr << "Failed to load nvEncodeAPI64.dll" << std::endl;
+            return false;
+        }
+        
+        // Get entry point
+        typedef NVENCSTATUS (NVENCAPI *NvEncodeAPIGetMaxSupportedVersionProc)(uint32_t*);
+        NvEncodeAPIGetMaxSupportedVersionProc nvEncGetMaxSupportedVersion = 
+            (NvEncodeAPIGetMaxSupportedVersionProc)GetProcAddress(nvEncLib, "NvEncodeAPIGetMaxSupportedVersion");
+        
+        if (!nvEncGetMaxSupportedVersion) {
+            std::cerr << "Failed to get NvEncodeAPIGetMaxSupportedVersion entry point" << std::endl;
+            return false;
+        }
+        
+        uint32_t version = 0;
+        NVENCSTATUS nvStatus = nvEncGetMaxSupportedVersion(&version);
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to query max supported version: " << nvStatus << std::endl;
+            return false;
+        }
+        
+        uint32_t currentVersion = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
+        if (currentVersion > version) {
+            std::cerr << "Current driver version does not support this NVENC version" << std::endl;
+            return false;
+        }
+        
+        // Get function list
+        typedef NVENCSTATUS (NVENCAPI *NvEncodeAPICreateInstanceProc)(NV_ENCODE_API_FUNCTION_LIST*);
+        NvEncodeAPICreateInstanceProc nvEncodeAPICreateInstance = 
+            (NvEncodeAPICreateInstanceProc)GetProcAddress(nvEncLib, "NvEncodeAPICreateInstance");
+        
+        if (!nvEncodeAPICreateInstance) {
+            std::cerr << "Failed to get NvEncodeAPICreateInstance entry point" << std::endl;
+            return false;
+        }
+        
+        NV_ENCODE_API_FUNCTION_LIST encFuncList = {NV_ENCODE_API_FUNCTION_LIST_VER};
+        nvStatus = nvEncodeAPICreateInstance(&encFuncList);
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to create NVENC API instance: " << nvStatus << std::endl;
+            return false;
+        }
+        
+        // Copy function pointers
+        nvenc.nvEncOpenEncodeSession = encFuncList.nvEncOpenEncodeSession;
+        nvenc.nvEncGetEncodeGUIDCount = encFuncList.nvEncGetEncodeGUIDCount;
+        nvenc.nvEncGetEncodeGUIDs = encFuncList.nvEncGetEncodeGUIDs;
+        nvenc.nvEncGetEncodePresetCount = encFuncList.nvEncGetEncodePresetCount;
+        nvenc.nvEncGetEncodePresetGUIDs = encFuncList.nvEncGetEncodePresetGUIDs;
+        nvenc.nvEncGetEncodePresetConfig = encFuncList.nvEncGetEncodePresetConfig;
+        nvenc.nvEncGetEncodeCaps = encFuncList.nvEncGetEncodeCaps;
+        nvenc.nvEncInitializeEncoder = encFuncList.nvEncInitializeEncoder;
+        nvenc.nvEncCreateInputBuffer = encFuncList.nvEncCreateInputBuffer;
+        nvenc.nvEncCreateBitstreamBuffer = encFuncList.nvEncCreateBitstreamBuffer;
+        nvenc.nvEncEncodePicture = encFuncList.nvEncEncodePicture;
+        nvenc.nvEncLockBitstream = encFuncList.nvEncLockBitstream;
+        nvenc.nvEncUnlockBitstream = encFuncList.nvEncUnlockBitstream;
+        nvenc.nvEncMapInputResource = encFuncList.nvEncMapInputResource;
+        nvenc.nvEncUnmapInputResource = encFuncList.nvEncUnmapInputResource;
+        nvenc.nvEncDestroyInputBuffer = encFuncList.nvEncDestroyInputBuffer;
+        nvenc.nvEncDestroyBitstreamBuffer = encFuncList.nvEncDestroyBitstreamBuffer;
+        nvenc.nvEncInvalidateRefFrames = encFuncList.nvEncInvalidateRefFrames;
+        nvenc.nvEncRegisterResource = encFuncList.nvEncRegisterResource;
+        nvenc.nvEncUnregisterResource = encFuncList.nvEncUnregisterResource;
+        nvenc.nvEncReconfigureEncoder = encFuncList.nvEncReconfigureEncoder;
+        nvenc.nvEncDestroyEncoder = encFuncList.nvEncDestroyEncoder;
+        nvenc.nvEncOpenEncodeSessionEx = encFuncList.nvEncOpenEncodeSessionEx;
+        
+        std::cout << "NVENC API loaded successfully" << std::endl;
+        return true;
+    }
+    
+    bool configureEncoderForLowLatency() {
+        // Check if H.264 encoding is supported
+        uint32_t encodeGUIDCount = 0;
+        NVENCSTATUS nvStatus = nvenc.nvEncGetEncodeGUIDCount(encoder, &encodeGUIDCount);
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to get encode GUID count: " << nvStatus << std::endl;
+            return false;
+        }
+        
+        std::vector<GUID> encodeGUIDs(encodeGUIDCount);
+        nvStatus = nvenc.nvEncGetEncodeGUIDs(encoder, encodeGUIDs.data(), encodeGUIDCount, &encodeGUIDCount);
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to get encode GUIDs: " << nvStatus << std::endl;
+            return false;
+        }
+        
+        bool h264Supported = false;
+        for (uint32_t i = 0; i < encodeGUIDCount; i++) {
+            if (memcmp(&encodeGUIDs[i], &NV_ENC_CODEC_H264_GUID, sizeof(GUID)) == 0) {
+                h264Supported = true;
+                break;
+            }
+        }
+        
+        if (!h264Supported) {
+            std::cerr << "H.264 encoding not supported on this GPU" << std::endl;
+            return false;
+        }
+        
+        // Get preset GUIDs
+        uint32_t presetGUIDCount = 0;
+        nvStatus = nvenc.nvEncGetEncodePresetCount(encoder, NV_ENC_CODEC_H264_GUID, &presetGUIDCount);
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to get preset count: " << nvStatus << std::endl;
+            return false;
+        }
+        
+        std::cout << "Available presets: " << presetGUIDCount << std::endl;
+        
+        std::vector<GUID> presetGUIDs(presetGUIDCount);
+        nvStatus = nvenc.nvEncGetEncodePresetGUIDs(encoder, NV_ENC_CODEC_H264_GUID, presetGUIDs.data(), presetGUIDCount, &presetGUIDCount);
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to get preset GUIDs: " << nvStatus << std::endl;
+            return false;
+        }
+        
+        // Use the first preset GUID (usually this is the highest quality preset)
+        GUID selectedPresetGUID = presetGUIDs[0];
+        
+        std::cout << "Using first available preset for low latency configuration" << std::endl;
+        
+        // Initialize encoder parameters with a simplified approach
+        initializeParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        initializeParams.encodeGUID = NV_ENC_CODEC_H264_GUID;
+        initializeParams.presetGUID = selectedPresetGUID;
+        initializeParams.encodeWidth = encodeWidth;
+        initializeParams.encodeHeight = encodeHeight;
+        initializeParams.darWidth = width;
+        initializeParams.darHeight = height;
+        initializeParams.frameRateNum = 60;
+        initializeParams.frameRateDen = 1;
+        initializeParams.enablePTD = 1;
+        initializeParams.reportSliceOffsets = 0;
+        initializeParams.enableSubFrameWrite = 0;
+        initializeParams.maxEncodeWidth = encodeWidth;
+        initializeParams.maxEncodeHeight = encodeHeight;
+        
+        // Get the default config for the selected preset
+        NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER};
+        presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+        
+        nvStatus = nvenc.nvEncGetEncodePresetConfig(encoder, NV_ENC_CODEC_H264_GUID, selectedPresetGUID, &presetConfig);
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to get preset config: " << nvStatus << std::endl;
+            return false;
+        }
+        
+        // Copy the preset config to our encoder config
+        memcpy(&encodeConfig, &presetConfig.presetCfg, sizeof(encodeConfig));
+        
+        // Customize the config for low latency
+        encodeConfig.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+        encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
+        encodeConfig.frameIntervalP = 1;  // Use only P-frames (no B-frames)
+        
+        // Configure rate control for CBR low latency
+        encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        
+        // Calculate bit rate based on resolution (0.1 bits per pixel at 60 fps)
+        uint32_t bitRateInKBps = static_cast<uint32_t>((encodeWidth * encodeHeight * 60 * 0.1) / 1000);
+        encodeConfig.rcParams.averageBitRate = bitRateInKBps * 1000;  // In bps
+        encodeConfig.rcParams.maxBitRate = encodeConfig.rcParams.averageBitRate;
+        
+        // Set VBV buffer size for low latency
+        encodeConfig.rcParams.vbvBufferSize = encodeConfig.rcParams.averageBitRate / 60;
+        encodeConfig.rcParams.vbvInitialDelay = encodeConfig.rcParams.vbvBufferSize;
+        
+        // Specify output in byte stream format (Annex B)
+        encodeConfig.encodeCodecConfig.h264Config.outputAUD = 1;
+        encodeConfig.encodeCodecConfig.h264Config.sliceMode = 3;  // MB count
+        encodeConfig.encodeCodecConfig.h264Config.sliceModeData = 63;  // MBs per slice
+        
+        // Set config pointer
+        initializeParams.encodeConfig = &encodeConfig;
+        
+        // Initialize the encoder
+        std::cout << "Initializing encoder with first available preset..." << std::endl;
+        nvStatus = nvenc.nvEncInitializeEncoder(encoder, &initializeParams);
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to initialize encoder: " << nvStatus << std::endl;
+            return false;
+        }
+        
+        std::cout << "Encoder initialized successfully" << std::endl;
+        return true;
+    }
+    
+    bool createBuffers() {
+        // Create input and output buffers for double buffering
+        encoderBuffers.resize(2);
+        
+        for (int i = 0; i < 2; i++) {
+            auto& buffer = encoderBuffers[i];
+            
+            // Create input texture
+            D3D11_TEXTURE2D_DESC texDesc = {};
+            texDesc.Width = encodeWidth;
+            texDesc.Height = encodeHeight;
+            texDesc.MipLevels = 1;
+            texDesc.ArraySize = 1;
+            texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            texDesc.SampleDesc.Count = 1;
+            texDesc.Usage = D3D11_USAGE_DEFAULT;
+            texDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+            
+            HRESULT hr = d3d11Device->CreateTexture2D(&texDesc, nullptr, &buffer.texture);
+            if (FAILED(hr)) {
+                std::cerr << "Failed to create input texture: " << hr << std::endl;
+                return false;
+            }
+            
+            // Register texture with NVENC
+            NV_ENC_REGISTER_RESOURCE registerParams = {NV_ENC_REGISTER_RESOURCE_VER};
+            registerParams.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+            registerParams.resourceToRegister = buffer.texture.Get();
+            registerParams.width = encodeWidth;
+            registerParams.height = encodeHeight;
+            registerParams.bufferFormat = NV_ENC_BUFFER_FORMAT_ABGR;
+            
+            NVENCSTATUS nvStatus = nvenc.nvEncRegisterResource(encoder, &registerParams);
+            if (nvStatus != NV_ENC_SUCCESS) {
+                std::cerr << "Failed to register resource: " << nvStatus << std::endl;
+                return false;
+            }
+            
+            buffer.registeredResource = registerParams.registeredResource;
+            
+            // Create bitstream buffer for output
+            NV_ENC_CREATE_BITSTREAM_BUFFER createBitstreamParams = {NV_ENC_CREATE_BITSTREAM_BUFFER_VER};
+            
+            nvStatus = nvenc.nvEncCreateBitstreamBuffer(encoder, &createBitstreamParams);
+            if (nvStatus != NV_ENC_SUCCESS) {
+                std::cerr << "Failed to create bitstream buffer: " << nvStatus << std::endl;
+                return false;
+            }
+            
+            buffer.bitstreamBuffer = createBitstreamParams.bitstreamBuffer;
+        }
+        
+        std::cout << "Created " << encoderBuffers.size() << " encoder buffers" << std::endl;
+        return true;
+    }
+    
+    bool uploadFrameData(EncoderBuffer& buffer, const std::vector<uint8_t>& frameData) {
+        // Create staging texture
+        ComPtr<ID3D11Texture2D> stagingTexture;
+        D3D11_TEXTURE2D_DESC stagingDesc = {};
+        stagingDesc.Width = width;
+        stagingDesc.Height = height;
+        stagingDesc.MipLevels = 1;
+        stagingDesc.ArraySize = 1;
+        stagingDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        stagingDesc.SampleDesc.Count = 1;
+        stagingDesc.Usage = D3D11_USAGE_STAGING;
+        stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        
+        HRESULT hr = d3d11Device->CreateTexture2D(&stagingDesc, nullptr, &stagingTexture);
+        if (FAILED(hr)) {
+            std::cerr << "Failed to create staging texture: " << hr << std::endl;
+            return false;
+        }
+        
+        // Map staging texture
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        hr = d3d11Context->Map(stagingTexture.Get(), 0, D3D11_MAP_WRITE, 0, &mapped);
+        if (FAILED(hr)) {
+            std::cerr << "Failed to map staging texture: " << hr << std::endl;
+            return false;
+        }
+        
+        // Copy frame data to staging texture
+        const uint8_t* src = frameData.data();
+        uint8_t* dst = reinterpret_cast<uint8_t*>(mapped.pData);
+        
+        for (int y = 0; y < height; y++) {
+            memcpy(dst, src, width * 4);
+            src += width * 4;
+            dst += mapped.RowPitch;
+        }
+        
+        d3d11Context->Unmap(stagingTexture.Get(), 0);
+        
+        // Copy from staging texture to input texture
+        d3d11Context->CopyResource(buffer.texture.Get(), stagingTexture.Get());
+        
+        return true;
+    }
+    
+    void cleanup() {
+        if (encoder) {
+            // Destroy all resources
+            for (auto& buffer : encoderBuffers) {
+                if (buffer.bitstreamBuffer) {
+                    nvenc.nvEncDestroyBitstreamBuffer(encoder, buffer.bitstreamBuffer);
+                }
+                
+                if (buffer.registeredResource) {
+                    nvenc.nvEncUnregisterResource(encoder, buffer.registeredResource);
+                }
+            }
+            
+            // Destroy encoder
+            nvenc.nvEncDestroyEncoder(encoder);
+            
+            // No need to close session - nvEncDestroyEncoder does this
+            encoder = nullptr;
+        }
+        
+        // Unload library
+        if (nvEncLib) {
+            FreeLibrary(nvEncLib);
+            nvEncLib = nullptr;
+        }
+    }
+};
+
+// Simple UDP networking class
+class UDPServer {
+private:
+    SOCKET serverSocket;
+    sockaddr_in clientAddr;
+    bool clientConnected = false;
+    
+public:
+    UDPServer() : serverSocket(INVALID_SOCKET) {}
+    ~UDPServer() {
+        cleanup();
+    }
+    
+    bool initialize(int port = 8888) {
+        // Initialize Winsock
+        WSADATA wsaData;
+        if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+            std::cerr << "WSAStartup failed" << std::endl;
+            return false;
+        }
+        
+        // Create socket
+        serverSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (serverSocket == INVALID_SOCKET) {
+            std::cerr << "Socket creation failed: " << WSAGetLastError() << std::endl;
+            WSACleanup();
+            return false;
+        }
+        
+        // Bind socket
+        sockaddr_in serverAddr;
+        serverAddr.sin_family = AF_INET;
+        serverAddr.sin_addr.s_addr = INADDR_ANY;
+        serverAddr.sin_port = htons(port);
+        
+        if (bind(serverSocket, (sockaddr*)&serverAddr, sizeof(serverAddr)) == SOCKET_ERROR) {
+            std::cerr << "Bind failed: " << WSAGetLastError() << std::endl;
+            closesocket(serverSocket);
+            WSACleanup();
+            return false;
+        }
+        
+        // Set non-blocking mode
+        u_long mode = 1;
+        if (ioctlsocket(serverSocket, FIONBIO, &mode) == SOCKET_ERROR) {
+            std::cerr << "Failed to set non-blocking mode: " << WSAGetLastError() << std::endl;
+        }
+        
+        std::cout << "UDP server initialized on port " << port << std::endl;
+        return true;
+    }
+    
+    bool waitForClient(int timeoutMs = 5000) {
+        if (clientConnected) {
+            return true;
+        }
+        
+        char buffer[1024];
+        int addrLen = sizeof(clientAddr);
+        
+        auto startTime = std::chrono::steady_clock::now();
+        
+        while (true) {
+            // Check for a connection request packet
+            int bytesReceived = recvfrom(serverSocket, buffer, sizeof(buffer), 0, (sockaddr*)&clientAddr, &addrLen);
+            
+            if (bytesReceived > 0) {
+                char clientIP[INET_ADDRSTRLEN];
+                inet_ntop(AF_INET, &clientAddr.sin_addr, clientIP, sizeof(clientIP));
+                std::cout << "Client connected from " << clientIP << ":" << ntohs(clientAddr.sin_port) << std::endl;
+                
+                // Send acknowledgment
+                const char* ack = "CONNECTED";
+                sendto(serverSocket, ack, static_cast<int>(strlen(ack)), 0, (sockaddr*)&clientAddr, sizeof(clientAddr));
+                
+                clientConnected = true;
+                return true;
+            }
+            
+            // Check timeout
+            auto currentTime = std::chrono::steady_clock::now();
+            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(currentTime - startTime).count();
+            
+            if (elapsedMs >= timeoutMs) {
+                return false;
+            }
+            
+            // Sleep to avoid busy waiting
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    
+    bool sendFrame(const std::vector<uint8_t>& frameData) {
+        if (!clientConnected) {
+            return false;
+        }
+        
+        // Simple protocol: 8-byte header with frame size followed by frame data
+        uint64_t frameSize = frameData.size();
+        
+        // Send header
+        if (sendto(serverSocket, (const char*)&frameSize, sizeof(frameSize), 0, (sockaddr*)&clientAddr, sizeof(clientAddr)) == SOCKET_ERROR) {
+            std::cerr << "Failed to send frame header: " << WSAGetLastError() << std::endl;
+            return false;
+        }
+        
+        // Send frame data (may need to fragment for large frames)
+        const size_t MAX_UDP_PAYLOAD = 1400; // Stay below typical MTU
+        
+        size_t bytesSent = 0;
+        while (bytesSent < frameData.size()) {
+            size_t chunkSize = (MAX_UDP_PAYLOAD < (frameData.size() - bytesSent)) ? MAX_UDP_PAYLOAD : (frameData.size() - bytesSent);
+            
+            int result = sendto(
+                serverSocket,
+                (const char*)frameData.data() + bytesSent,
+                static_cast<int>(chunkSize),
+                0,
+                (sockaddr*)&clientAddr,
+                sizeof(clientAddr)
+            );
+            
+            if (result == SOCKET_ERROR) {
+                std::cerr << "Failed to send frame data: " << WSAGetLastError() << std::endl;
+                return false;
+            }
+            
+            bytesSent += chunkSize;
+        }
+        
+        return true;
+    }
+    
+private:
+    void cleanup() {
+        if (serverSocket != INVALID_SOCKET) {
+            closesocket(serverSocket);
+            serverSocket = INVALID_SOCKET;
+        }
+        
+        WSACleanup();
     }
 };
 
 int main() {
-    std::cout << "PiPlayNow - Server Component" << std::endl;
-    std::cout << "============================" << std::endl;
+    std::cout << "PiPlayNow Low Latency Screen Capture Server" << std::endl;
+    std::cout << "==========================================" << std::endl;
     
-    // Create logs directory if it doesn't exist
-    CreateDirectoryA("logs", nullptr);
-    
-    // Try DXGI first, then fall back to GDI
-    ScreenCapture screenCapture;
-    GDIScreenCapture gdiScreenCapture;
-    bool usingDXGI = false;
-    
-    // Initialize screen capture (try DXGI first)
-    if (screenCapture.initialize()) {
-        usingDXGI = true;
-        std::cout << "Using DXGI Desktop Duplication for screen capture" << std::endl;
-    } else {
-        std::cout << "DXGI Desktop Duplication not available, trying GDI fallback..." << std::endl;
-        if (!gdiScreenCapture.initialize()) {
-            std::cerr << "Failed to initialize screen capture with either method" << std::endl;
-            return 1;
-        }
-        std::cout << "Using GDI BitBlt for screen capture" << std::endl;
-    }
-    
-    // Get screen dimensions from the active capture method
-    int screenWidth = usingDXGI ? screenCapture.getWidth() : gdiScreenCapture.getWidth();
-    int screenHeight = usingDXGI ? screenCapture.getHeight() : gdiScreenCapture.getHeight();
-    
-    // Initialize video encoder with the correct dimensions
-    VideoEncoder videoEncoder;
-    if (!videoEncoder.initialize(screenWidth, screenHeight)) {
-        std::cerr << "Failed to initialize video encoder" << std::endl;
-        return 1;
-    }
-    
-    NetworkSender networkSender;
-    if (!networkSender.initialize("127.0.0.1", 5000)) {  // Changed to localhost for testing
-        std::cerr << "Failed to initialize network sender" << std::endl;
-        return 1;
-    }
-    
+    // Initialize telemetry
     TelemetryLogger telemetryLogger;
     
-    // Main loop
-    std::cout << "Starting streaming loop. Press Ctrl+C to exit." << std::endl;
-    std::cout << "--------------------------------------------" << std::endl;
-    std::cout << "Component Status:" << std::endl;
-    std::cout << "  Screen Capture: " << (usingDXGI ? "DXGI Desktop Duplication" : "GDI BitBlt") << std::endl;
-    std::cout << "  Resolution: " << screenWidth << "x" << screenHeight << std::endl;
-    std::cout << "  Video Encoder: " << (videoEncoder.isUsingRealNvenc() ? "Real NVENC" : "Simulated NVENC") << std::endl;
-    std::cout << "  Network Target: " << "127.0.0.1" << ":" << "5000" << std::endl;
-    std::cout << "  Telemetry Logging: Enabled" << std::endl;
-    std::cout << "--------------------------------------------" << std::endl;
+    // Initialize screen capture
+    ScreenCapture screenCapture;
+    if (!screenCapture.initialize()) {
+        std::cerr << "Failed to initialize screen capture" << std::endl;
+        return 1;
+    }
     
-    uint64_t frameId = 0;
-    std::vector<uint8_t> rawFrame;
+    // Initialize encoder
+    NVENCEncoder encoder;
+    if (!encoder.initialize(screenCapture.getWidth(), screenCapture.getHeight(), screenCapture.getD3D11Device())) {
+        std::cerr << "Failed to initialize encoder" << std::endl;
+        return 1;
+    }
+    
+    // Initialize network
+    UDPServer server;
+    if (!server.initialize(8888)) {
+        std::cerr << "Failed to initialize UDP server" << std::endl;
+        return 1;
+    }
+    
+    std::cout << "Waiting for client connection..." << std::endl;
+    if (!server.waitForClient(60000)) { // Wait up to 60 seconds
+        std::cerr << "No client connected within timeout period" << std::endl;
+        return 1;
+    }
+    
+    std::cout << "Starting streaming loop" << std::endl;
+    
+    // Streaming loop
+    std::vector<uint8_t> capturedFrame;
     std::vector<uint8_t> encodedFrame;
+    uint64_t frameId = 0;
     
     while (true) {
         FrameTelemetry telemetry;
         telemetry.frameId = frameId++;
         
-        // Capture frame using appropriate method
+        // Capture frame
         telemetry.captureStart = std::chrono::high_resolution_clock::now();
-        bool captureSuccess = usingDXGI ? 
-            screenCapture.captureFrame(rawFrame) : 
-            gdiScreenCapture.captureFrame(rawFrame);
+        bool frameAvailable = screenCapture.captureFrame(capturedFrame);
         telemetry.captureEnd = std::chrono::high_resolution_clock::now();
         
-        if (!captureSuccess) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(16)); // ~60fps
+        if (!frameAvailable) {
+            // No new frame, skip this iteration
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
         
         // Encode frame
         telemetry.encodeStart = std::chrono::high_resolution_clock::now();
-        bool encodeSuccess = videoEncoder.encodeFrame(rawFrame, encodedFrame);
-        telemetry.encodeEnd = std::chrono::high_resolution_clock::now();
-        
-        if (!encodeSuccess) {
-            std::cerr << "Failed to encode frame " << frameId << std::endl;
-            continue;
+        if (!encoder.encodeFrame(capturedFrame, encodedFrame)) {
+            std::cerr << "Failed to encode frame" << std::endl;
+            break;
         }
+        telemetry.encodeEnd = std::chrono::high_resolution_clock::now();
         
         // Send frame
         telemetry.sendStart = std::chrono::high_resolution_clock::now();
-        bool sendSuccess = networkSender.sendPacket(encodedFrame);
-        telemetry.sendEnd = std::chrono::high_resolution_clock::now();
-        
-        if (!sendSuccess) {
-            std::cerr << "Failed to send frame " << frameId << std::endl;
-            continue;
+        if (!server.sendFrame(encodedFrame)) {
+            std::cerr << "Failed to send frame" << std::endl;
+            break;
         }
+        telemetry.sendEnd = std::chrono::high_resolution_clock::now();
         
         // Log telemetry
         telemetry.packetSize = encodedFrame.size();
         telemetryLogger.logFrame(telemetry);
         
-        // Print status every 100 frames
+        // Print stats occasionally
         if (frameId % 100 == 0) {
-            auto captureTimeMs = std::chrono::duration_cast<std::chrono::microseconds>(
-                telemetry.captureEnd - telemetry.captureStart).count() / 1000.0;
+            auto captureTime = std::chrono::duration_cast<std::chrono::milliseconds>(
+                telemetry.captureEnd - telemetry.captureStart).count();
                 
-            auto encodeTimeMs = std::chrono::duration_cast<std::chrono::microseconds>(
-                telemetry.encodeEnd - telemetry.encodeStart).count() / 1000.0;
+            auto encodeTime = std::chrono::duration_cast<std::chrono::milliseconds>(
+                telemetry.encodeEnd - telemetry.encodeStart).count();
                 
-            auto sendTimeMs = std::chrono::duration_cast<std::chrono::microseconds>(
-                telemetry.sendEnd - telemetry.sendStart).count() / 1000.0;
+            auto sendTime = std::chrono::duration_cast<std::chrono::milliseconds>(
+                telemetry.sendEnd - telemetry.sendStart).count();
                 
-            auto totalLatencyMs = std::chrono::duration_cast<std::chrono::microseconds>(
-                telemetry.sendEnd - telemetry.captureStart).count() / 1000.0;
+            auto totalTime = std::chrono::duration_cast<std::chrono::milliseconds>(
+                telemetry.sendEnd - telemetry.captureStart).count();
                 
             std::cout << "Frame " << frameId << ": "
-                      << "Capture: " << captureTimeMs << "ms, "
-                      << "Encode: " << encodeTimeMs << "ms, "
-                      << "Send: " << sendTimeMs << "ms, "
-                      << "Total: " << totalLatencyMs << "ms, "
-                      << "Size: " << encodedFrame.size() / 1024 << "KB";
-            
-            // Add fragmentation info
-            if (encodedFrame.size() > 65000) {
-                size_t fragments = (encodedFrame.size() + 65000 - 1) / 65000;
-                std::cout << " (split into " << fragments << " fragments)";
-            }
-            
-            std::cout << std::endl;
+                      << "Capture: " << captureTime << "ms, "
+                      << "Encode: " << encodeTime << "ms, "
+                      << "Send: " << sendTime << "ms, "
+                      << "Total: " << totalTime << "ms, "
+                      << "Size: " << encodedFrame.size() << " bytes" << std::endl;
         }
         
-        // Target ~60fps
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        // Cap frame rate if needed
+        // std::this_thread::sleep_for(std::chrono::milliseconds(16)); // ~60 FPS
     }
     
+    std::cout << "Streaming ended" << std::endl;
     return 0;
 }

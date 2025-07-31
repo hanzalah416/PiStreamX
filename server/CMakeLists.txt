@@ -36,9 +36,6 @@ if(WIN32)
         dxgi.lib
         ws2_32.lib
         userenv.lib
-        # CUDA libraries
-        cuda.lib
-        cudart.lib
         # NVIDIA Video Codec SDK library - corrected path
         "${CMAKE_SOURCE_DIR}/external/nvidia_video_codec_sdk/Lib/x64/nvencodeapi.lib"
     )
