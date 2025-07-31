@@ -146,27 +146,59 @@ public:
         
         // Get output (monitor)
         IDXGIOutput* dxgiOutput = nullptr;
-        hr = dxgiAdapter->EnumOutputs(0, &dxgiOutput);
+        bool outputFound = false;
+        
+        // First, enumerate and display all outputs
+        UINT i = 0;
+        while (dxgiAdapter->EnumOutputs(i, &dxgiOutput) != DXGI_ERROR_NOT_FOUND) {
+            std::cout << "Found display output: " << i << std::endl;
+            
+            // Get output description
+            DXGI_OUTPUT_DESC desc;
+            if (SUCCEEDED(dxgiOutput->GetDesc(&desc))) {
+                std::wcout << "  Display name: " << desc.DeviceName << std::endl;
+                std::cout << "  Attached to desktop: " << (desc.AttachedToDesktop ? "Yes" : "No") << std::endl;
+            }
+            
+            dxgiOutput->Release();
+            ++i;
+        }
+        
+        // Now try each output until one works
+        for (UINT j = 0; j < i; j++) {
+            std::cout << "Trying to duplicate display output: " << j << std::endl;
+            
+            hr = dxgiAdapter->EnumOutputs(j, &dxgiOutput);
+            if (SUCCEEDED(hr)) {
+                // Query for IDXGIOutput1
+                IDXGIOutput1* dxgiOutput1 = nullptr;
+                hr = dxgiOutput->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&dxgiOutput1));
+                
+                if (SUCCEEDED(hr)) {
+                    // Create desktop duplication
+                    hr = dxgiOutput1->DuplicateOutput(d3dDevice, &dxgiOutputDuplication);
+                    dxgiOutput1->Release();
+                    
+                    if (SUCCEEDED(hr)) {
+                        std::cout << "Successfully created desktop duplication for output " << j << std::endl;
+                        outputFound = true;
+                        dxgiOutput->Release();
+                        break; // Successfully created duplication
+                    } else {
+                        std::cerr << "Failed to create desktop duplication for output " << j << ". Error code: " << hr << std::endl;
+                    }
+                } else {
+                    std::cerr << "Failed to get IDXGIOutput1 for output " << j << ". Error code: " << hr << std::endl;
+                }
+                
+                dxgiOutput->Release();
+            }
+        }
+        
         dxgiAdapter->Release();
-        if (FAILED(hr)) {
-            std::cerr << "Failed to get DXGI output. Error code: " << hr << std::endl;
-            return false;
-        }
         
-        // Query for IDXGIOutput1
-        IDXGIOutput1* dxgiOutput1 = nullptr;
-        hr = dxgiOutput->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&dxgiOutput1));
-        dxgiOutput->Release();
-        if (FAILED(hr)) {
-            std::cerr << "Failed to get IDXGIOutput1. Error code: " << hr << std::endl;
-            return false;
-        }
-        
-        // Create desktop duplication
-        hr = dxgiOutput1->DuplicateOutput(d3dDevice, &dxgiOutputDuplication);
-        dxgiOutput1->Release();
-        if (FAILED(hr)) {
-            std::cerr << "Failed to create desktop duplication. Error code: " << hr << std::endl;
+        if (!outputFound) {
+            std::cerr << "Failed to create desktop duplication for any output." << std::endl;
             return false;
         }
         
@@ -261,6 +293,114 @@ public:
         if (d3dDevice) {
             d3dDevice->Release();
             d3dDevice = nullptr;
+        }
+    }
+    
+    int getWidth() const { return width; }
+    int getHeight() const { return height; }
+};
+
+// GDI-based screen capture as a fallback method
+class GDIScreenCapture {
+private:
+    int width = 1920;
+    int height = 1080;
+    HDC hdcScreen = NULL;
+    HDC hdcMemory = NULL;
+    HBITMAP hbmScreen = NULL;
+
+public:
+    GDIScreenCapture() = default;
+    ~GDIScreenCapture() {
+        cleanup();
+    }
+    
+    bool initialize() {
+        // Get screen dimensions
+        width = GetSystemMetrics(SM_CXSCREEN);
+        height = GetSystemMetrics(SM_CYSCREEN);
+        
+        std::cout << "Initializing GDI screen capture (" << width << "x" << height << ")" << std::endl;
+        
+        // Create device contexts
+        hdcScreen = GetDC(NULL);
+        if (!hdcScreen) {
+            std::cerr << "Failed to get screen DC" << std::endl;
+            return false;
+        }
+        
+        hdcMemory = CreateCompatibleDC(hdcScreen);
+        if (!hdcMemory) {
+            std::cerr << "Failed to create compatible DC" << std::endl;
+            cleanup();
+            return false;
+        }
+        
+        // Create compatible bitmap
+        hbmScreen = CreateCompatibleBitmap(hdcScreen, width, height);
+        if (!hbmScreen) {
+            std::cerr << "Failed to create compatible bitmap" << std::endl;
+            cleanup();
+            return false;
+        }
+        
+        // Select bitmap into memory DC
+        SelectObject(hdcMemory, hbmScreen);
+        
+        std::cout << "GDI screen capture initialized: " << width << "x" << height << std::endl;
+        return true;
+    }
+    
+    bool captureFrame(std::vector<uint8_t>& frameData) {
+        // Capture screen to memory DC
+        if (!BitBlt(hdcMemory, 0, 0, width, height, hdcScreen, 0, 0, SRCCOPY)) {
+            std::cerr << "BitBlt failed: " << GetLastError() << std::endl;
+            return false;
+        }
+        
+        // Get bitmap info
+        BITMAP bmpScreen;
+        GetObject(hbmScreen, sizeof(BITMAP), &bmpScreen);
+        
+        // Create bitmap info header
+        BITMAPINFOHEADER bi;
+        bi.biSize = sizeof(BITMAPINFOHEADER);
+        bi.biWidth = width;
+        bi.biHeight = -height; // Negative for top-down
+        bi.biPlanes = 1;
+        bi.biBitCount = 32;
+        bi.biCompression = BI_RGB;
+        bi.biSizeImage = 0;
+        bi.biXPelsPerMeter = 0;
+        bi.biYPelsPerMeter = 0;
+        bi.biClrUsed = 0;
+        bi.biClrImportant = 0;
+        
+        // Resize frame data
+        frameData.resize(width * height * 4);
+        
+        // Get bitmap bits
+        if (!GetDIBits(hdcMemory, hbmScreen, 0, height, frameData.data(), 
+                     (BITMAPINFO*)&bi, DIB_RGB_COLORS)) {
+            std::cerr << "GetDIBits failed: " << GetLastError() << std::endl;
+            return false;
+        }
+        
+        return true;
+    }
+    
+    void cleanup() {
+        if (hbmScreen) {
+            DeleteObject(hbmScreen);
+            hbmScreen = NULL;
+        }
+        if (hdcMemory) {
+            DeleteDC(hdcMemory);
+            hdcMemory = NULL;
+        }
+        if (hdcScreen) {
+            ReleaseDC(NULL, hdcScreen);
+            hdcScreen = NULL;
         }
     }
     
@@ -397,10 +537,13 @@ class VideoEncoder {
 private:
     int width = 0;
     int height = 0;
+    int encodeWidth = 1280;  // Fixed encoding width
+    int encodeHeight = 720;  // Fixed encoding height
     
     // NVENC-specific members
     NV_ENC_INITIALIZE_PARAMS initializeParams = {0};
     NV_ENC_CONFIG encodeConfig = {0};
+    NV_ENC_CREATE_INPUT_BUFFER createInputBuffer = {0}; // Store this for later reference
     void* encoder = nullptr;            // NV_ENC_INPUT_PTR in actual implementation
     CUcontext cuContext = nullptr;      // CUDA context
     CUdevice cuDevice = 0;              // CUDA device
@@ -458,6 +601,11 @@ public:
         this->height = height;
         
         std::cout << "Initializing NVENC encoder (" << width << "x" << height << ")" << std::endl;
+        
+        // Use 854x480 (480p) for encoding to reduce memory usage
+        int encodeWidth = 854;
+        int encodeHeight = 480;
+        std::cout << "Setting fixed encode resolution to " << encodeWidth << "x" << encodeHeight << " for minimal memory usage" << std::endl;
         
         // 1. Initialize CUDA and create a CUDA context
         std::cout << "Initializing CUDA..." << std::endl;
@@ -521,11 +669,27 @@ public:
         std::cout << "Structure versions - initializeParams: " << initializeParams.version 
                   << ", encodeConfig: " << encodeConfig.version << std::endl;
         
+        // Ensure dimensions are properly aligned for NVENC
+        // Width must be at least divisible by 4, height by 2, but 16x16 is recommended
+        int alignedWidth = ((encodeWidth + 15) / 16) * 16;   // Make sure it's divisible by 16
+        int alignedHeight = ((encodeHeight + 15) / 16) * 16; // Make sure it's divisible by 16
+        
+        std::cout << "Original capture dimensions: " << width << "x" << height << std::endl;
+        std::cout << "Encoding at: " << encodeWidth << "x" << encodeHeight << std::endl;
+        std::cout << "Aligned dimensions: " << alignedWidth << "x" << alignedHeight << std::endl;
+        
         // Set encoding dimensions
-        initializeParams.encodeWidth = width;
-        initializeParams.encodeHeight = height;
-        initializeParams.darWidth = width;
-        initializeParams.darHeight = height;
+        initializeParams.encodeWidth = alignedWidth;
+        initializeParams.encodeHeight = alignedHeight;
+        initializeParams.darWidth = encodeWidth;    // Display aspect ratio uses original dimensions
+        initializeParams.darHeight = encodeHeight;
+        
+        // REQUIRED: Set maximum encode dimensions to prevent over-allocation
+        initializeParams.maxEncodeWidth = alignedWidth;
+        initializeParams.maxEncodeHeight = alignedHeight;
+        
+        std::cout << "Aligned dimensions: " << alignedWidth << "x" << alignedHeight 
+                  << " (original: " << width << "x" << height << ")" << std::endl;
         
         // Set frame rate
         initializeParams.frameRateNum = 60;
@@ -533,8 +697,10 @@ public:
         initializeParams.enablePTD = 1;
         initializeParams.reportSliceOffsets = 0;
         initializeParams.enableSubFrameWrite = 0;
-        initializeParams.maxEncodeWidth = width;
-        initializeParams.maxEncodeHeight = height;
+        
+        // These lines were previously removed but are critical to prevent memory over-allocation
+        initializeParams.maxEncodeWidth = alignedWidth;
+        initializeParams.maxEncodeHeight = alignedHeight;
         
         // Basic H.264 configuration
         initializeParams.encodeGUID = NV_ENC_CODEC_H264_GUID;
@@ -550,18 +716,40 @@ public:
         std::cout << "Preset config versions - presetConfig: " << presetConfig.version 
                   << ", presetCfg: " << presetConfig.presetCfg.version << std::endl;
         
-        std::cout << "Calling nvEncGetEncodePresetConfig..." << std::endl;
+        std::cout << "Calling nvEncGetEncodePresetConfigEx with ULTRA_LOW_LATENCY tuning..." << std::endl;
         
-        nvStatus = nvenc.nvEncGetEncodePresetConfig(encoder, 
-                                                   NV_ENC_CODEC_H264_GUID,
-                                                   NV_ENC_PRESET_P1_GUID,
-                                                   &presetConfig);
-        std::cout << "nvEncGetEncodePresetConfig returned status: " << nvStatus << std::endl;
+        // Use the newer API with tuning info for P1 preset
+        NV_ENC_TUNING_INFO tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        nvStatus = nvenc.nvEncGetEncodePresetConfigEx(encoder, 
+                                                     NV_ENC_CODEC_H264_GUID,
+                                                     NV_ENC_PRESET_P1_GUID,
+                                                     tuningInfo,
+                                                     &presetConfig);
+        std::cout << "nvEncGetEncodePresetConfigEx returned status: " << nvStatus << std::endl;
         
         if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to get preset config: " << nvStatus << std::endl;
+            std::cerr << "Failed to get P1 preset config with ULTRA_LOW_LATENCY: " << nvStatus << std::endl;
             
-            // Let's try to get supported presets first
+            // Try with LOW_LATENCY tuning instead
+            std::cout << "Trying with LOW_LATENCY tuning..." << std::endl;
+            tuningInfo = NV_ENC_TUNING_INFO_LOW_LATENCY;
+            
+            memset(&presetConfig, 0, sizeof(presetConfig));
+            presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
+            presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+            
+            nvStatus = nvenc.nvEncGetEncodePresetConfigEx(encoder, 
+                                                         NV_ENC_CODEC_H264_GUID,
+                                                         NV_ENC_PRESET_P1_GUID,
+                                                         tuningInfo,
+                                                         &presetConfig);
+            std::cout << "LOW_LATENCY tuning returned status: " << nvStatus << std::endl;
+        }
+        
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to get P1 preset config with both tuning modes: " << nvStatus << std::endl;
+            
+            // Fallback to enumerating supported presets
             std::cout << "Attempting to enumerate supported presets..." << std::endl;
             uint32_t encodePresetCount = 0;
             nvStatus = nvenc.nvEncGetEncodePresetCount(encoder, NV_ENC_CODEC_H264_GUID, &encodePresetCount);
@@ -572,159 +760,231 @@ public:
                 uint32_t actualPresetCount = 0;
                 nvStatus = nvenc.nvEncGetEncodePresetGUIDs(encoder, NV_ENC_CODEC_H264_GUID, 
                                                           presetGUIDs.data(), encodePresetCount, &actualPresetCount);
-                std::cout << "Got " << actualPresetCount << " supported presets:" << std::endl;
                 
-                // Log all available presets
-                for (uint32_t i = 0; i < actualPresetCount; i++) {
-                    GUID& guid = presetGUIDs[i];
-                    std::cout << "  Preset " << i << ": {" 
-                              << std::hex << std::uppercase
-                              << guid.Data1 << "-"
-                              << guid.Data2 << "-"
-                              << guid.Data3 << "-"
-                              << (int)guid.Data4[0] << (int)guid.Data4[1] << "-"
-                              << (int)guid.Data4[2] << (int)guid.Data4[3] 
-                              << (int)guid.Data4[4] << (int)guid.Data4[5]
-                              << (int)guid.Data4[6] << (int)guid.Data4[7]
-                              << std::dec << "}" << std::endl;
-                }
-                
-                // Try using Preset 10 (P1 - fastest/lowest latency)
-                if (actualPresetCount > 10) {
-                    std::cout << "Trying Preset 10 (P1 - fastest/lowest latency)..." << std::endl;
+                if (nvStatus == NV_ENC_SUCCESS && actualPresetCount > 0) {
+                    std::cout << "Trying first available preset with tuning info..." << std::endl;
                     
                     // Reset the preset config structure completely
                     memset(&presetConfig, 0, sizeof(presetConfig));
                     presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
                     presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
                     
-                    std::cout << "Reset preset config - version: " << presetConfig.version 
-                              << ", presetCfg version: " << presetConfig.presetCfg.version << std::endl;
-                    
-                    nvStatus = nvenc.nvEncGetEncodePresetConfig(encoder, 
-                                                               NV_ENC_CODEC_H264_GUID,
-                                                               presetGUIDs[10],
-                                                               &presetConfig);
-                    std::cout << "P1 preset config returned: " << nvStatus << std::endl;
-                    
-                    // If P1 still fails, try a few other presets
-                    if (nvStatus != NV_ENC_SUCCESS) {
-                        std::cout << "P1 failed, trying other presets..." << std::endl;
-                        for (int tryPreset = 0; tryPreset < std::min(5, (int)actualPresetCount); tryPreset++) {
-                            memset(&presetConfig, 0, sizeof(presetConfig));
-                            presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
-                            presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
-                            
-                            nvStatus = nvenc.nvEncGetEncodePresetConfig(encoder, 
-                                                                       NV_ENC_CODEC_H264_GUID,
-                                                                       presetGUIDs[tryPreset],
-                                                                       &presetConfig);
-                            std::cout << "Preset " << tryPreset << " returned: " << nvStatus << std::endl;
-                            if (nvStatus == NV_ENC_SUCCESS) {
-                                std::cout << "Success with preset " << tryPreset << std::endl;
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    // Fallback to first available preset
-                    std::cout << "Trying first available preset..." << std::endl;
-                    memset(&presetConfig, 0, sizeof(presetConfig));
-                    presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
-                    presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
-                    
-                    nvStatus = nvenc.nvEncGetEncodePresetConfig(encoder, 
-                                                               NV_ENC_CODEC_H264_GUID,
-                                                               presetGUIDs[0],
-                                                               &presetConfig);
+                    // Try the first preset with ULTRA_LOW_LATENCY tuning
+                    nvStatus = nvenc.nvEncGetEncodePresetConfigEx(encoder, 
+                                                                 NV_ENC_CODEC_H264_GUID,
+                                                                 presetGUIDs[0],
+                                                                 NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                                                                 &presetConfig);
                     std::cout << "First preset config returned: " << nvStatus << std::endl;
+                    
+                    if (nvStatus != NV_ENC_SUCCESS) {
+                        // Try with LOW_LATENCY instead
+                        memset(&presetConfig, 0, sizeof(presetConfig));
+                        presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
+                        presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+                        
+                        nvStatus = nvenc.nvEncGetEncodePresetConfigEx(encoder, 
+                                                                     NV_ENC_CODEC_H264_GUID,
+                                                                     presetGUIDs[0],
+                                                                     NV_ENC_TUNING_INFO_LOW_LATENCY,
+                                                                     &presetConfig);
+                        std::cout << "First preset with LOW_LATENCY returned: " << nvStatus << std::endl;
+                    }
                 }
             }
-            
-            if (nvStatus != NV_ENC_SUCCESS) {
-                std::cout << "All presets failed, trying manual configuration..." << std::endl;
-                // Skip preset entirely and manually configure
-                memset(&encodeConfig, 0, sizeof(encodeConfig));
-                encodeConfig.version = NV_ENC_CONFIG_VER;
-                
-                // Set basic H.264 configuration manually
-                encodeConfig.profileGUID = NV_ENC_H264_PROFILE_MAIN_GUID;
-                encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-                encodeConfig.rcParams.averageBitRate = 5000000;
-                encodeConfig.rcParams.maxBitRate = 5000000;
-                encodeConfig.rcParams.vbvBufferSize = 5000000 / 60;
-                encodeConfig.rcParams.vbvInitialDelay = 5000000 / 60;
-                encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
-                encodeConfig.frameIntervalP = 1;
-                
-                // H.264 specific settings
-                encodeConfig.encodeCodecConfig.h264Config.sliceMode = 0; // Default slice mode
-                encodeConfig.encodeCodecConfig.h264Config.sliceModeData = 0;
-                encodeConfig.encodeCodecConfig.h264Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-                
-                nvStatus = NV_ENC_SUCCESS; // Pretend preset worked
-                std::cout << "Manual configuration set up" << std::endl;
-            } else {
-                // Copy preset configuration
-                memcpy(&encodeConfig, &presetConfig.presetCfg, sizeof(encodeConfig));
-                std::cout << "Using preset configuration successfully" << std::endl;
-            }
-        } else {
-            // Copy preset configuration (original preset worked)
+        }
+        
+        if (nvStatus == NV_ENC_SUCCESS) {
+            // Successfully got preset configuration
             memcpy(&encodeConfig, &presetConfig.presetCfg, sizeof(encodeConfig));
-            std::cout << "Using original preset configuration" << std::endl;
+            std::cout << "Using preset configuration successfully with tuning info" << std::endl;
+        } else {
+            // Final fallback - use manual configuration without presets
+            std::cout << "All preset attempts failed, using manual configuration..." << std::endl;
+            memset(&encodeConfig, 0, sizeof(encodeConfig));
+            encodeConfig.version = NV_ENC_CONFIG_VER;
+            
+            // Set basic H.264 configuration manually
+            encodeConfig.profileGUID = NV_ENC_H264_PROFILE_MAIN_GUID;
+            encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+            encodeConfig.rcParams.averageBitRate = 5000000;
+            encodeConfig.rcParams.maxBitRate = 5000000;
+            encodeConfig.rcParams.vbvBufferSize = 5000000 / 60;
+            encodeConfig.rcParams.vbvInitialDelay = 5000000 / 60;
+            encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
+            encodeConfig.frameIntervalP = 1;
+            
+            // H.264 specific settings
+            encodeConfig.encodeCodecConfig.h264Config.sliceMode = 0; // Default slice mode
+            encodeConfig.encodeCodecConfig.h264Config.sliceModeData = 0;
+            encodeConfig.encodeCodecConfig.h264Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+            
+            nvStatus = NV_ENC_SUCCESS; // Reset status for manual config
+            std::cout << "Manual configuration set up" << std::endl;
         }
         
         // Customize encoding parameters for ultra-low latency streaming
-        std::cout << "Applying low-latency customizations..." << std::endl;
-        encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        encodeConfig.rcParams.averageBitRate = 5000000; // 5 Mbps
-        encodeConfig.rcParams.maxBitRate = 5000000;     // Same as average for CBR
+        std::cout << "Applying ultra-minimal memory usage settings..." << std::endl;
         
-        // Very small VBV buffer for low latency
-        encodeConfig.rcParams.vbvBufferSize = 5000000 / 60; // Single frame buffer
-        encodeConfig.rcParams.vbvInitialDelay = encodeConfig.rcParams.vbvBufferSize;
+        // Use CBR with very low bitrate to minimize memory usage
+        encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        encodeConfig.rcParams.averageBitRate = 1000000; // 1 Mbps
+        encodeConfig.rcParams.maxBitRate = 1000000;     // 1 Mbps max
+        
+        // Use minimal VBV buffer size
+        encodeConfig.rcParams.vbvBufferSize = 1000000 / 30;  // 33KB buffer (1 frame)
+        encodeConfig.rcParams.vbvInitialDelay = 1000000 / 60; // Half buffer size
         
         // Set GOP structure for low latency
-        encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH; // Use infinite GOP for streaming
+        encodeConfig.gopLength = 15; // 0.5 second at 30fps
         encodeConfig.frameIntervalP = 1; // No B-frames, only I and P frames
         
-        // Configure H.264 specific settings
-        encodeConfig.encodeCodecConfig.h264Config.sliceMode = 3; // Slice per frame
-        encodeConfig.encodeCodecConfig.h264Config.sliceModeData = 1; // 1 slice per frame
+        // Configure H.264 specific settings for memory efficiency
+        encodeConfig.encodeCodecConfig.h264Config.sliceMode = 0; // Default slice mode
+        encodeConfig.encodeCodecConfig.h264Config.sliceModeData = 0;
         encodeConfig.encodeCodecConfig.h264Config.separateColourPlaneFlag = 0;
-        encodeConfig.encodeCodecConfig.h264Config.disableDeblockingFilterIDC = 0;
+        encodeConfig.encodeCodecConfig.h264Config.disableDeblockingFilterIDC = 1; // Disable deblocking filter to save memory
         encodeConfig.encodeCodecConfig.h264Config.spsId = 0;
         encodeConfig.encodeCodecConfig.h264Config.ppsId = 0;
-        encodeConfig.encodeCodecConfig.h264Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+        encodeConfig.encodeCodecConfig.h264Config.idrPeriod = 15; // Match GOP length
+        encodeConfig.encodeCodecConfig.h264Config.repeatSPSPPS = 1; // Repeat headers for streaming
+        encodeConfig.encodeCodecConfig.h264Config.maxNumRefFrames = 1; // Absolute minimum reference frames
         
-        // Initialize the encoder
-        std::cout << "About to initialize NVENC encoder..." << std::endl;
-        std::cout << "initializeParams version: " << initializeParams.version << std::endl;
-        std::cout << "encodeConfig version: " << encodeConfig.version << std::endl;
-        std::cout << "Encoder handle: " << encoder << std::endl;
-        std::cout << "Encode dimensions: " << initializeParams.encodeWidth << "x" << initializeParams.encodeHeight << std::endl;
+        // Set profile to baseline to minimize memory requirements
+        encodeConfig.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID;
+        
+        // Disable advanced features that use more memory
+        encodeConfig.rcParams.enableAQ = 0; // Disable adaptive quantization
+        encodeConfig.rcParams.enableMinQP = 0;
+        encodeConfig.rcParams.enableMaxQP = 0;
+        encodeConfig.rcParams.enableInitialRCQP = 0;
+        
+        // Ensure we're using exactly the right dimensions before initializing
+        initializeParams = {0};
+        initializeParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        initializeParams.encodeGUID = NV_ENC_CODEC_H264_GUID;
+        initializeParams.presetGUID = NV_ENC_PRESET_P1_GUID;
+        initializeParams.encodeWidth = alignedWidth;
+        initializeParams.encodeHeight = alignedHeight;
+        initializeParams.maxEncodeWidth = alignedWidth;    // CRITICAL for memory management
+        initializeParams.maxEncodeHeight = alignedHeight;  // CRITICAL for memory management
+        initializeParams.darWidth = encodeWidth;
+        initializeParams.darHeight = encodeHeight;
+        initializeParams.frameRateNum = 30;  // Reduced to 30fps to minimize memory requirements
+        initializeParams.frameRateDen = 1;
+        initializeParams.enablePTD = 1;                   // Important for proper timestamping
+        initializeParams.reportSliceOffsets = 0;
+        initializeParams.enableSubFrameWrite = 0;
+        initializeParams.enableOutputInVidmem = 0;
+        initializeParams.enableMEOnlyMode = 0;
+        initializeParams.encodeConfig = &encodeConfig;    // CRITICAL: don't forget this pointer
+        
+        // Log detailed parameters for debugging
+        std::cout << "About to initialize NVENC encoder with:" << std::endl;
+        std::cout << "- Resolution: " << initializeParams.encodeWidth << "x" << initializeParams.encodeHeight << std::endl;
+        std::cout << "- Max resolution: " << initializeParams.maxEncodeWidth << "x" << initializeParams.maxEncodeHeight << std::endl;
+        std::cout << "- Bitrate: " << encodeConfig.rcParams.averageBitRate << std::endl;
+        std::cout << "- Rate control: " << encodeConfig.rcParams.rateControlMode << std::endl;
+        std::cout << "- Buffer size: " << encodeConfig.rcParams.vbvBufferSize << std::endl;
+        std::cout << "- Encoder handle: " << encoder << std::endl;
         
         nvStatus = nvenc.nvEncInitializeEncoder(encoder, &initializeParams);
         std::cout << "nvEncInitializeEncoder returned status: " << nvStatus << std::endl;
+        
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to initialize encoder with standard settings: " << nvStatus << std::endl;
+            
+            // Try with minimal profile settings
+            std::cout << "Trying fallback with minimal profile settings..." << std::endl;
+            
+            // Reset encoder configuration
+            memset(&encodeConfig, 0, sizeof(encodeConfig));
+            encodeConfig.version = NV_ENC_CONFIG_VER;
+            
+            // Use baseline profile for H.264 with minimal features
+            encodeConfig.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID;
+            encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+            encodeConfig.rcParams.averageBitRate = 1000000; // 1 Mbps
+            encodeConfig.rcParams.maxBitRate = 1000000;
+            encodeConfig.rcParams.vbvBufferSize = 1000000 / 30; // 33.3KB
+            encodeConfig.rcParams.vbvInitialDelay = 1000000 / 60; // 16.7KB
+            
+            // Minimal GOP structure
+            encodeConfig.gopLength = 30;
+            encodeConfig.frameIntervalP = 1;
+            
+            // Minimal H.264 specific settings
+            encodeConfig.encodeCodecConfig.h264Config.idrPeriod = 30;
+            encodeConfig.encodeCodecConfig.h264Config.maxNumRefFrames = 1;
+            
+            // Further reduce resolution to 720p for fallback
+            int fallbackWidth = 1280;
+            int fallbackHeight = 720;
+            
+            // Ensure divisible by 16
+            fallbackWidth = (fallbackWidth / 16) * 16;
+            fallbackHeight = (fallbackHeight / 16) * 16;
+            
+            std::cout << "Fallback using reduced resolution: " << fallbackWidth << "x" << fallbackHeight << std::endl;
+            
+            // CRITICAL: Reset all initialization params properly
+            memset(&initializeParams, 0, sizeof(initializeParams));
+            initializeParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
+            initializeParams.encodeGUID = NV_ENC_CODEC_H264_GUID;
+            initializeParams.presetGUID = NV_ENC_PRESET_P1_GUID;
+            initializeParams.encodeWidth = fallbackWidth;
+            initializeParams.encodeHeight = fallbackHeight;
+            initializeParams.maxEncodeWidth = fallbackWidth;    // CRITICAL
+            initializeParams.maxEncodeHeight = fallbackHeight;  // CRITICAL
+            initializeParams.darWidth = fallbackWidth;
+            initializeParams.darHeight = fallbackHeight;
+            initializeParams.frameRateNum = 30;  // Lower framerate for fallback
+            initializeParams.frameRateDen = 1;
+            initializeParams.enablePTD = 1;
+            initializeParams.encodeConfig = &encodeConfig;  // CRITICAL
+            
+            // Log fallback parameters
+            std::cout << "Fallback parameters:" << std::endl;
+            std::cout << "- Resolution: " << initializeParams.encodeWidth << "x" << initializeParams.encodeHeight << std::endl;
+            std::cout << "- Max resolution: " << initializeParams.maxEncodeWidth << "x" << initializeParams.maxEncodeHeight << std::endl;
+            std::cout << "- Bitrate: " << encodeConfig.rcParams.averageBitRate << " bps" << std::endl;
+            
+            // Try initialization again
+            nvStatus = nvenc.nvEncInitializeEncoder(encoder, &initializeParams);
+            std::cout << "Fallback initialization returned status: " << nvStatus << std::endl;
+        }
         
         if (nvStatus != NV_ENC_SUCCESS) {
             std::cerr << "Failed to initialize encoder: " << nvStatus << std::endl;
             
             // Print detailed error information
             switch (nvStatus) {
-                case 1: std::cerr << "Error: NV_ENC_ERR_NO_ENCODE_DEVICE" << std::endl; break;
-                case 2: std::cerr << "Error: NV_ENC_ERR_UNSUPPORTED_PARAM" << std::endl; break;
-                case 3: std::cerr << "Error: NV_ENC_ERR_LOCK_BUSY" << std::endl; break;
-                case 4: std::cerr << "Error: NV_ENC_ERR_INVALID_PTR" << std::endl; break;
-                case 5: std::cerr << "Error: NV_ENC_ERR_INVALID_EVENT" << std::endl; break;
-                case 6: std::cerr << "Error: NV_ENC_ERR_INVALID_PARAM" << std::endl; break;
-                case 7: std::cerr << "Error: NV_ENC_ERR_INVALID_CALL" << std::endl; break;
-                case 8: std::cerr << "Error: NV_ENC_ERR_OUT_OF_MEMORY" << std::endl; break;
-                case 9: std::cerr << "Error: NV_ENC_ERR_ENCODER_NOT_INITIALIZED" << std::endl; break;
-                case 10: std::cerr << "Error: NV_ENC_ERR_UNSUPPORTED_DEVICE" << std::endl; break;
+                case 1: std::cerr << "Error: NV_ENC_ERR_NO_ENCODE_DEVICE - No encode capable devices were detected" << std::endl; break;
+                case 2: std::cerr << "Error: NV_ENC_ERR_UNSUPPORTED_PARAM - Unsupported parameter was passed by the application" << std::endl; break;
+                case 3: std::cerr << "Error: NV_ENC_ERR_LOCK_BUSY - Encoder device busy, probably being used by other clients" << std::endl; break;
+                case 4: std::cerr << "Error: NV_ENC_ERR_INVALID_PTR - One or more invalid pointers were passed by the application" << std::endl; break;
+                case 5: std::cerr << "Error: NV_ENC_ERR_INVALID_EVENT - Invalid event registration/unregistration by application" << std::endl; break;
+                case 6: std::cerr << "Error: NV_ENC_ERR_INVALID_PARAM - One or more invalid parameters were passed by the application" << std::endl; break;
+                case 7: std::cerr << "Error: NV_ENC_ERR_INVALID_CALL - API call was not valid for current state" << std::endl; break;
+                case 8: 
+                    std::cerr << "Error: NV_ENC_ERR_OUT_OF_MEMORY - GPU memory was insufficient for operation" << std::endl;
+                    std::cerr << "       - This can happen if maxEncodeWidth/maxEncodeHeight are not set properly" << std::endl;
+                    std::cerr << "       - It can also happen if another application is using the GPU heavily" << std::endl;
+                    std::cerr << "       - Try lowering resolution further or closing other GPU applications" << std::endl;
+                    break;
+                case 9: std::cerr << "Error: NV_ENC_ERR_ENCODER_NOT_INITIALIZED - Encoder not initialized, need to call NvEncInitializeEncoder() first" << std::endl; break;
+                case 10: std::cerr << "Error: NV_ENC_ERR_UNSUPPORTED_DEVICE - Current GPU device isn't supported by NVENC" << std::endl; break;
                 default: std::cerr << "Error: Unknown NVENC error code: " << nvStatus << std::endl; break;
             }
+            
+            // Print current encoder parameters for debugging
+            std::cout << "Debugging encoder parameters:" << std::endl;
+            std::cout << "- Encode dimensions: " << initializeParams.encodeWidth << "x" << initializeParams.encodeHeight << std::endl;
+            std::cout << "- Max dimensions: " << initializeParams.maxEncodeWidth << "x" << initializeParams.maxEncodeHeight << std::endl;
+            std::cout << "- Frame rate: " << initializeParams.frameRateNum << "/" << initializeParams.frameRateDen << std::endl;
+            std::cout << "- Rate control mode: " << encodeConfig.rcParams.rateControlMode << std::endl;
+            std::cout << "- Bitrate: " << encodeConfig.rcParams.averageBitRate << " bps" << std::endl;
+            std::cout << "- VBV buffer size: " << encodeConfig.rcParams.vbvBufferSize << " bytes" << std::endl;
             
             return false;
         }
@@ -734,29 +994,34 @@ public:
         NV_ENC_CREATE_BITSTREAM_BUFFER createBitstreamBuffer = {0};
         createBitstreamBuffer.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
         
-        NV_ENC_CREATE_INPUT_BUFFER createInputBuffer = {0};
-        createInputBuffer.version = NV_ENC_CREATE_INPUT_BUFFER_VER;
-        createInputBuffer.width = width;
-        createInputBuffer.height = height;
-        createInputBuffer.memoryHeap = NV_ENC_MEMORY_HEAP_SYSMEM_CACHED;
-        createInputBuffer.bufferFmt = NV_ENC_BUFFER_FORMAT_ARGB; // Changed from ABGR to ARGB for BGRA input
+        // Initialize our member variable
+        this->createInputBuffer = {0};
+        this->createInputBuffer.version = NV_ENC_CREATE_INPUT_BUFFER_VER;
+        this->createInputBuffer.width = alignedWidth;   // Use aligned dimensions for 720p
+        this->createInputBuffer.height = alignedHeight;
+        this->createInputBuffer.memoryHeap = NV_ENC_MEMORY_HEAP_SYSMEM_CACHED;
         
-        // Create 2 sets of buffers for double buffering
-        for (int i = 0; i < 2; i++) {
-            nvStatus = nvenc.nvEncCreateInputBuffer(encoder, &createInputBuffer);
-            if (nvStatus != NV_ENC_SUCCESS) {
-                std::cerr << "Failed to create input buffer " << i << ": " << nvStatus << std::endl;
-                return false;
-            }
-            encoderInputBuffers.push_back(createInputBuffer.inputBuffer);
-            
-            nvStatus = nvenc.nvEncCreateBitstreamBuffer(encoder, &createBitstreamBuffer);
-            if (nvStatus != NV_ENC_SUCCESS) {
-                std::cerr << "Failed to create bitstream buffer " << i << ": " << nvStatus << std::endl;
-                return false;
-            }
-            encoderOutputBuffers.push_back(createBitstreamBuffer.bitstreamBuffer);
+        // Use ARGB for better compatibility with the BGRA byte order of captured frames
+        // ABGR (A-B-G-R) = (0x000000FF, 0x0000FF00, 0x00FF0000, 0xFF000000) in memory
+        // BGRA in memory = (B-G-R-A) which is compatible with ABGR format for NVENC
+        this->createInputBuffer.bufferFmt = NV_ENC_BUFFER_FORMAT_ABGR; // Matches BGRA input
+        
+        // Create only 1 buffer to minimize memory usage
+        int i = 0;
+        std::cout << "Creating single input/output buffer to minimize memory usage" << std::endl;
+        nvStatus = nvenc.nvEncCreateInputBuffer(encoder, &this->createInputBuffer);
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to create input buffer: " << nvStatus << std::endl;
+            return false;
         }
+        encoderInputBuffers.push_back(this->createInputBuffer.inputBuffer);
+        
+        nvStatus = nvenc.nvEncCreateBitstreamBuffer(encoder, &createBitstreamBuffer);
+        if (nvStatus != NV_ENC_SUCCESS) {
+            std::cerr << "Failed to create bitstream buffer: " << nvStatus << std::endl;
+            return false;
+        }
+        encoderOutputBuffers.push_back(createBitstreamBuffer.bitstreamBuffer);
         
         std::cout << "NVENC encoder initialized successfully" << std::endl;
         return true;
@@ -792,11 +1057,31 @@ public:
         uint8_t* pInputBuffer = static_cast<uint8_t*>(lockInputParams.bufferDataPtr);
         int inputPitch = lockInputParams.pitch;
         
-        // Copy raw frame data to NVENC buffer
-        for (int y = 0; y < height; y++) {
-            memcpy(pInputBuffer + y * inputPitch, 
-                   rawFrame.data() + y * width * 4, 
-                   width * 4);
+        // Scale from original resolution to encoding resolution (1280x720)
+        // Simple nearest-neighbor scaling for now
+        float scaleX = static_cast<float>(width) / encodeWidth;
+        float scaleY = static_cast<float>(height) / encodeHeight;
+        
+        for (int y = 0; y < encodeHeight; y++) {
+            for (int x = 0; x < encodeWidth; x++) {
+                // Calculate source coordinates
+                int srcX = static_cast<int>(x * scaleX);
+                int srcY = static_cast<int>(y * scaleY);
+                
+                // Ensure bounds checking
+                srcX = std::min(srcX, width - 1);
+                srcY = std::min(srcY, height - 1);
+                
+                // Copy the pixel
+                int srcOffset = (srcY * width + srcX) * 4;
+                int dstOffset = y * inputPitch + x * 4;
+                
+                // Copy BGRA pixel
+                pInputBuffer[dstOffset + 0] = rawFrame[srcOffset + 0];  // B
+                pInputBuffer[dstOffset + 1] = rawFrame[srcOffset + 1];  // G
+                pInputBuffer[dstOffset + 2] = rawFrame[srcOffset + 2];  // R
+                pInputBuffer[dstOffset + 3] = rawFrame[srcOffset + 3];  // A
+            }
         }
         
         // Unlock input buffer
@@ -810,9 +1095,9 @@ public:
         NV_ENC_PIC_PARAMS picParams = {0};
         picParams.version = NV_ENC_PIC_PARAMS_VER;
         picParams.inputBuffer = inputBuffer;
-        picParams.bufferFmt = NV_ENC_BUFFER_FORMAT_ARGB; // Match the input buffer format
-        picParams.inputWidth = width;
-        picParams.inputHeight = height;
+        picParams.bufferFmt = this->createInputBuffer.bufferFmt; // Reference the member variable
+        picParams.inputWidth = encodeWidth;  // Use the encoding width (1280)
+        picParams.inputHeight = encodeHeight; // Use the encoding height (720)
         picParams.outputBitstream = outputBuffer;
         picParams.completionEvent = nullptr;
         picParams.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
@@ -859,15 +1144,31 @@ int main() {
     // Create logs directory if it doesn't exist
     CreateDirectoryA("logs", nullptr);
     
-    // Initialize components
+    // Try DXGI first, then fall back to GDI
     ScreenCapture screenCapture;
-    if (!screenCapture.initialize()) {
-        std::cerr << "Failed to initialize screen capture" << std::endl;
-        return 1;
+    GDIScreenCapture gdiScreenCapture;
+    bool usingDXGI = false;
+    
+    // Initialize screen capture (try DXGI first)
+    if (screenCapture.initialize()) {
+        usingDXGI = true;
+        std::cout << "Using DXGI Desktop Duplication for screen capture" << std::endl;
+    } else {
+        std::cout << "DXGI Desktop Duplication not available, trying GDI fallback..." << std::endl;
+        if (!gdiScreenCapture.initialize()) {
+            std::cerr << "Failed to initialize screen capture with either method" << std::endl;
+            return 1;
+        }
+        std::cout << "Using GDI BitBlt for screen capture" << std::endl;
     }
     
+    // Get screen dimensions from the active capture method
+    int screenWidth = usingDXGI ? screenCapture.getWidth() : gdiScreenCapture.getWidth();
+    int screenHeight = usingDXGI ? screenCapture.getHeight() : gdiScreenCapture.getHeight();
+    
+    // Initialize video encoder with the correct dimensions
     VideoEncoder videoEncoder;
-    if (!videoEncoder.initialize(screenCapture.getWidth(), screenCapture.getHeight())) {
+    if (!videoEncoder.initialize(screenWidth, screenHeight)) {
         std::cerr << "Failed to initialize video encoder" << std::endl;
         return 1;
     }
@@ -884,8 +1185,8 @@ int main() {
     std::cout << "Starting streaming loop. Press Ctrl+C to exit." << std::endl;
     std::cout << "--------------------------------------------" << std::endl;
     std::cout << "Component Status:" << std::endl;
-    std::cout << "  Screen Capture: Initialized" << std::endl;
-    std::cout << "  Resolution: " << screenCapture.getWidth() << "x" << screenCapture.getHeight() << std::endl;
+    std::cout << "  Screen Capture: " << (usingDXGI ? "DXGI Desktop Duplication" : "GDI BitBlt") << std::endl;
+    std::cout << "  Resolution: " << screenWidth << "x" << screenHeight << std::endl;
     std::cout << "  Video Encoder: " << (videoEncoder.isUsingRealNvenc() ? "Real NVENC" : "Simulated NVENC") << std::endl;
     std::cout << "  Network Target: " << "127.0.0.1" << ":" << "5000" << std::endl;
     std::cout << "  Telemetry Logging: Enabled" << std::endl;
@@ -899,9 +1200,11 @@ int main() {
         FrameTelemetry telemetry;
         telemetry.frameId = frameId++;
         
-        // Capture frame
+        // Capture frame using appropriate method
         telemetry.captureStart = std::chrono::high_resolution_clock::now();
-        bool captureSuccess = screenCapture.captureFrame(rawFrame);
+        bool captureSuccess = usingDXGI ? 
+            screenCapture.captureFrame(rawFrame) : 
+            gdiScreenCapture.captureFrame(rawFrame);
         telemetry.captureEnd = std::chrono::high_resolution_clock::now();
         
         if (!captureSuccess) {
