@@ -599,123 +599,135 @@ private:
         return true;
     }
     
-    bool configureEncoderForLowLatency() {
-        // Check if H.264 encoding is supported
-        uint32_t encodeGUIDCount = 0;
-        NVENCSTATUS nvStatus = nvenc.nvEncGetEncodeGUIDCount(encoder, &encodeGUIDCount);
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to get encode GUID count: " << nvStatus << std::endl;
-            return false;
+  bool configureEncoderForLowLatency() {
+    // Check if H.264 encoding is supported
+    uint32_t encodeGUIDCount = 0;
+    NVENCSTATUS nvStatus = nvenc.nvEncGetEncodeGUIDCount(encoder, &encodeGUIDCount);
+    if (nvStatus != NV_ENC_SUCCESS) {
+        std::cerr << "Failed to get encode GUID count: " << nvStatus << std::endl;
+        return false;
+    }
+
+    std::vector<GUID> encodeGUIDs(encodeGUIDCount);
+    nvStatus = nvenc.nvEncGetEncodeGUIDs(encoder, encodeGUIDs.data(), encodeGUIDCount, &encodeGUIDCount);
+    if (nvStatus != NV_ENC_SUCCESS) {
+        std::cerr << "Failed to get encode GUIDs: " << nvStatus << std::endl;
+        return false;
+    }
+
+    bool h264Supported = false;
+    for (uint32_t i = 0; i < encodeGUIDCount; i++) {
+        if (memcmp(&encodeGUIDs[i], &NV_ENC_CODEC_H264_GUID, sizeof(GUID)) == 0) {
+            h264Supported = true;
+            break;
         }
-        
-        std::vector<GUID> encodeGUIDs(encodeGUIDCount);
-        nvStatus = nvenc.nvEncGetEncodeGUIDs(encoder, encodeGUIDs.data(), encodeGUIDCount, &encodeGUIDCount);
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to get encode GUIDs: " << nvStatus << std::endl;
-            return false;
-        }
-        
-        bool h264Supported = false;
-        for (uint32_t i = 0; i < encodeGUIDCount; i++) {
-            if (memcmp(&encodeGUIDs[i], &NV_ENC_CODEC_H264_GUID, sizeof(GUID)) == 0) {
-                h264Supported = true;
-                break;
-            }
-        }
-        
-        if (!h264Supported) {
-            std::cerr << "H.264 encoding not supported on this GPU" << std::endl;
-            return false;
-        }
-        
-        // Get preset GUIDs
-        uint32_t presetGUIDCount = 0;
-        nvStatus = nvenc.nvEncGetEncodePresetCount(encoder, NV_ENC_CODEC_H264_GUID, &presetGUIDCount);
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to get preset count: " << nvStatus << std::endl;
-            return false;
-        }
-        
-        std::cout << "Available presets: " << presetGUIDCount << std::endl;
-        
-        std::vector<GUID> presetGUIDs(presetGUIDCount);
-        nvStatus = nvenc.nvEncGetEncodePresetGUIDs(encoder, NV_ENC_CODEC_H264_GUID, presetGUIDs.data(), presetGUIDCount, &presetGUIDCount);
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to get preset GUIDs: " << nvStatus << std::endl;
-            return false;
-        }
-        
-        // Use the first preset GUID (usually this is the highest quality preset)
-        GUID selectedPresetGUID = presetGUIDs[0];
-        
-        std::cout << "Using first available preset for low latency configuration" << std::endl;
-        
-        // Initialize encoder parameters with a simplified approach
-        initializeParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
-        initializeParams.encodeGUID = NV_ENC_CODEC_H264_GUID;
-        initializeParams.presetGUID = selectedPresetGUID;
-        initializeParams.encodeWidth = encodeWidth;
-        initializeParams.encodeHeight = encodeHeight;
-        initializeParams.darWidth = width;
-        initializeParams.darHeight = height;
-        initializeParams.frameRateNum = 60;
-        initializeParams.frameRateDen = 1;
-        initializeParams.enablePTD = 1;
-        initializeParams.reportSliceOffsets = 0;
-        initializeParams.enableSubFrameWrite = 0;
-        initializeParams.maxEncodeWidth = encodeWidth;
-        initializeParams.maxEncodeHeight = encodeHeight;
-        
-        // Get the default config for the selected preset
+    }
+
+    if (!h264Supported) {
+        std::cerr << "H.264 encoding not supported on this GPU" << std::endl;
+        return false;
+    }
+
+    // Get preset GUIDs
+    uint32_t presetGUIDCount = 0;
+    nvStatus = nvenc.nvEncGetEncodePresetCount(encoder, NV_ENC_CODEC_H264_GUID, &presetGUIDCount);
+    if (nvStatus != NV_ENC_SUCCESS) {
+        std::cerr << "Failed to get preset count: " << nvStatus << std::endl;
+        return false;
+    }
+
+    std::vector<GUID> presetGUIDs(presetGUIDCount);
+    nvStatus = nvenc.nvEncGetEncodePresetGUIDs(encoder, NV_ENC_CODEC_H264_GUID, presetGUIDs.data(), presetGUIDCount, &presetGUIDCount);
+    if (nvStatus != NV_ENC_SUCCESS) {
+        std::cerr << "Failed to get preset GUIDs: " << nvStatus << std::endl;
+        return false;
+    }
+
+    // Dynamically select a compatible preset
+    GUID selectedPresetGUID;
+    bool presetFound = false;
+
+    for (const auto& presetGUID : presetGUIDs) {
         NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER};
         presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
-        
-        nvStatus = nvenc.nvEncGetEncodePresetConfig(encoder, NV_ENC_CODEC_H264_GUID, selectedPresetGUID, &presetConfig);
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to get preset config: " << nvStatus << std::endl;
-            return false;
+
+        nvStatus = nvenc.nvEncGetEncodePresetConfig(encoder, NV_ENC_CODEC_H264_GUID, presetGUID, &presetConfig);
+        if (nvStatus == NV_ENC_SUCCESS) {
+            selectedPresetGUID = presetGUID;
+            presetFound = true;
+            std::cout << "Using compatible preset for low latency configuration" << std::endl;
+            break;
         }
-        
-        // Copy the preset config to our encoder config
-        memcpy(&encodeConfig, &presetConfig.presetCfg, sizeof(encodeConfig));
-        
-        // Customize the config for low latency
-        encodeConfig.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
-        encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
-        encodeConfig.frameIntervalP = 1;  // Use only P-frames (no B-frames)
-        
-        // Configure rate control for CBR low latency
-        encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        
-        // Calculate bit rate based on resolution (0.1 bits per pixel at 60 fps)
-        uint32_t bitRateInKBps = static_cast<uint32_t>((encodeWidth * encodeHeight * 60 * 0.1) / 1000);
-        encodeConfig.rcParams.averageBitRate = bitRateInKBps * 1000;  // In bps
-        encodeConfig.rcParams.maxBitRate = encodeConfig.rcParams.averageBitRate;
-        
-        // Set VBV buffer size for low latency
-        encodeConfig.rcParams.vbvBufferSize = encodeConfig.rcParams.averageBitRate / 60;
-        encodeConfig.rcParams.vbvInitialDelay = encodeConfig.rcParams.vbvBufferSize;
-        
-        // Specify output in byte stream format (Annex B)
-        encodeConfig.encodeCodecConfig.h264Config.outputAUD = 1;
-        encodeConfig.encodeCodecConfig.h264Config.sliceMode = 3;  // MB count
-        encodeConfig.encodeCodecConfig.h264Config.sliceModeData = 63;  // MBs per slice
-        
-        // Set config pointer
-        initializeParams.encodeConfig = &encodeConfig;
-        
-        // Initialize the encoder
-        std::cout << "Initializing encoder with first available preset..." << std::endl;
-        nvStatus = nvenc.nvEncInitializeEncoder(encoder, &initializeParams);
-        if (nvStatus != NV_ENC_SUCCESS) {
-            std::cerr << "Failed to initialize encoder: " << nvStatus << std::endl;
-            return false;
-        }
-        
-        std::cout << "Encoder initialized successfully" << std::endl;
-        return true;
     }
-    
+
+    if (!presetFound) {
+        std::cerr << "No compatible preset found for low latency configuration" << std::endl;
+        return false;
+    }
+
+    // Initialize encoder parameters with the selected preset
+    initializeParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
+    initializeParams.encodeGUID = NV_ENC_CODEC_H264_GUID;
+    initializeParams.presetGUID = selectedPresetGUID;
+    initializeParams.encodeWidth = encodeWidth;
+    initializeParams.encodeHeight = encodeHeight;
+    initializeParams.darWidth = width;
+    initializeParams.darHeight = height;
+    initializeParams.frameRateNum = 60;
+    initializeParams.frameRateDen = 1;
+    initializeParams.enablePTD = 1;
+    initializeParams.reportSliceOffsets = 0;
+    initializeParams.enableSubFrameWrite = 0;
+    initializeParams.maxEncodeWidth = encodeWidth;
+    initializeParams.maxEncodeHeight = encodeHeight;
+
+    NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER};
+    presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+
+    nvStatus = nvenc.nvEncGetEncodePresetConfig(encoder, NV_ENC_CODEC_H264_GUID, selectedPresetGUID, &presetConfig);
+    if (nvStatus != NV_ENC_SUCCESS) {
+        std::cerr << "Failed to get preset config: " << nvStatus << std::endl;
+        return false;
+    }
+
+    // Copy the preset config to our encoder config
+    memcpy(&encodeConfig, &presetConfig.presetCfg, sizeof(encodeConfig));
+
+    // Customize the config for low latency
+    encodeConfig.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+    encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
+    encodeConfig.frameIntervalP = 1;  // Use only P-frames (no B-frames)
+
+    // Configure rate control for CBR low latency
+    encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+
+    // Calculate bit rate based on resolution (0.1 bits per pixel at 60 fps)
+    uint32_t bitRateInKBps = static_cast<uint32_t>((encodeWidth * encodeHeight * 60 * 0.1) / 1000);
+    encodeConfig.rcParams.averageBitRate = bitRateInKBps * 1000;  // In bps
+    encodeConfig.rcParams.maxBitRate = encodeConfig.rcParams.averageBitRate;
+
+    // Set VBV buffer size for low latency
+    encodeConfig.rcParams.vbvBufferSize = encodeConfig.rcParams.averageBitRate / 60;
+    encodeConfig.rcParams.vbvInitialDelay = encodeConfig.rcParams.vbvBufferSize;
+
+    // Specify output in byte stream format (Annex B)
+    encodeConfig.encodeCodecConfig.h264Config.outputAUD = 1;
+    encodeConfig.encodeCodecConfig.h264Config.sliceMode = 3;  // MB count
+
+    // Set config pointer
+    initializeParams.encodeConfig = &encodeConfig;
+
+    // Initialize the encoder
+    std::cout << "Initializing encoder with selected preset..." << std::endl;
+    nvStatus = nvenc.nvEncInitializeEncoder(encoder, &initializeParams);
+    if (nvStatus != NV_ENC_SUCCESS) {
+        std::cerr << "Failed to initialize encoder: " << nvStatus << std::endl;
+        return false;
+    }
+
+    std::cout << "Encoder initialized successfully" << std::endl;
+    return true;
+}
     bool createBuffers() {
         // Create input and output buffers for double buffering
         encoderBuffers.resize(2);

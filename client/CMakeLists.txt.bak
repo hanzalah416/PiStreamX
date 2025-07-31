@@ -1,0 +1,125 @@
+cmake_minimum_required(VERSION 3.10)
+project(PiPlayNow)
+
+# Set C++ standard
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Platform specific settings
+if(WIN32)
+    # Windows-specific settings
+    message(STATUS "Configuring for Windows")
+    
+    # NVIDIA Video Codec SDK - Path relative to client directory
+    set(NVIDIA_VIDEO_CODEC_SDK_PATH "${CMAKE_SOURCE_DIR}/../external/nvidia_video_codec_sdk" CACHE PATH "Path to NVIDIA Video Codec SDK")
+    include_directories(${NVIDIA_VIDEO_CODEC_SDK_PATH}/Interface)
+    
+    # CUDA Toolkit - Adjust this path to match your CUDA installation
+    set(CUDA_PATH "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9" CACHE PATH "Path to CUDA Toolkit")
+    include_directories("${CUDA_PATH}/include")
+    link_directories("${CUDA_PATH}/lib/x64")
+    
+    # DirectX - use direct linking instead of find_package
+    include_directories("C:/Program Files (x86)/Windows Kits/10/Include/10.0.22621.0/um")
+    include_directories("C:/Program Files (x86)/Windows Kits/10/Include/10.0.22621.0/shared")
+    link_directories("C:/Program Files (x86)/Windows Kits/10/Lib/10.0.22621.0/um/x64")
+        ${CUDA_INCLUDE_DIRS}
+    )
+    
+    # Find CUDA
+    find_package(CUDA REQUIRED)
+    include_directories(${CUDA_INCLUDE_DIRS})
+    
+    # Client executable for Windows
+    add_executable(piplaynow_client 
+        main.cpp
+    )
+    
+    # Library directories
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        # 64-bit
+        link_directories(${NVIDIA_SDK_DIR}/Lib/x64)
+        link_directories(${LOCAL_NVIDIA_SDK_DIR}/Lib/x64)
+    else()
+        # 32-bit
+        link_directories(${NVIDIA_SDK_DIR}/Lib/Win32)
+        link_directories(${LOCAL_NVIDIA_SDK_DIR}/Lib/Win32)
+    endif()
+    
+    # Link libraries
+    target_link_libraries(piplaynow_client
+        ${CUDA_LIBRARIES}
+        d3d11
+        dxgi
+        ws2_32
+        nvcuvid
+        nvencodeapi
+    )
+    
+    # Copy NVIDIA libraries to output directory if they exist
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        # 64-bit
+        set(NVCUVID_DLL "${NVIDIA_SDK_DIR}/Lib/x64/nvcuvid.dll")
+        set(LOCAL_NVCUVID_DLL "${LOCAL_NVIDIA_SDK_DIR}/Lib/x64/nvcuvid.dll")
+        set(NVENCODEAPI_DLL "${NVIDIA_SDK_DIR}/Lib/x64/nvencodeapi.dll")
+        set(LOCAL_NVENCODEAPI_DLL "${LOCAL_NVIDIA_SDK_DIR}/Lib/x64/nvencodeapi.dll")
+    else()
+        # 32-bit
+        set(NVCUVID_DLL "${NVIDIA_SDK_DIR}/Lib/Win32/nvcuvid.dll")
+        set(LOCAL_NVCUVID_DLL "${LOCAL_NVIDIA_SDK_DIR}/Lib/Win32/nvcuvid.dll")
+        set(NVENCODEAPI_DLL "${NVIDIA_SDK_DIR}/Lib/Win32/nvencodeapi.dll")
+        set(LOCAL_NVENCODEAPI_DLL "${LOCAL_NVIDIA_SDK_DIR}/Lib/Win32/nvencodeapi.dll")
+    endif()
+    
+    # Check if DLL files exist before copying
+    if(EXISTS ${NVCUVID_DLL})
+        file(COPY ${NVCUVID_DLL} DESTINATION ${CMAKE_BINARY_DIR})
+    elseif(EXISTS ${LOCAL_NVCUVID_DLL})
+        file(COPY ${LOCAL_NVCUVID_DLL} DESTINATION ${CMAKE_BINARY_DIR})
+    else()
+        message(WARNING "nvcuvid.dll not found at ${NVCUVID_DLL} or ${LOCAL_NVCUVID_DLL}. You'll need to manually copy this file to the build directory.")
+    endif()
+    
+    if(EXISTS ${NVENCODEAPI_DLL})
+        file(COPY ${NVENCODEAPI_DLL} DESTINATION ${CMAKE_BINARY_DIR})
+    elseif(EXISTS ${LOCAL_NVENCODEAPI_DLL})
+        file(COPY ${LOCAL_NVENCODEAPI_DLL} DESTINATION ${CMAKE_BINARY_DIR})
+    else()
+        message(WARNING "nvencodeapi.dll not found at ${NVENCODEAPI_DLL} or ${LOCAL_NVENCODEAPI_DLL}. You'll need to manually copy this file to the build directory.")
+    endif()
+
+elseif(UNIX AND NOT APPLE)
+    # Linux-specific settings
+    message(STATUS "Configuring for Linux")
+    
+    # Find SDL2
+    find_package(SDL2 REQUIRED)
+    include_directories(${SDL2_INCLUDE_DIRS})
+    
+    # Find FFmpeg (for a real implementation)
+    # find_package(FFmpeg REQUIRED)
+    # include_directories(${FFMPEG_INCLUDE_DIRS})
+    
+    # Client executable for Linux
+    add_executable(piplaynow_client 
+        main.cpp
+        decoder.cpp
+    )
+    
+    # Link libraries
+    target_link_libraries(piplaynow_client
+        ${SDL2_LIBRARIES}
+        # ${FFMPEG_LIBRARIES}
+        pthread
+    )
+endif()
+
+# Install target
+install(TARGETS piplaynow_client DESTINATION bin)
+
+# Create logs directory
+if(WIN32)
+    file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/logs)
+else()
+    file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/logs)
+endif()

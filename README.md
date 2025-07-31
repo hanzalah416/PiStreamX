@@ -94,10 +94,39 @@ All metrics are logged to CSV/JSON files and can be analyzed using the included 
 ```bash
 # Clone the repository
 git clone https://github.com/yourusername/piplaynow.git
-cd piplaynow/server
+cd piplaynow
 
-# Build the server component
-mkdir build && cd build
+# Build the server component (Windows)
+cd server
+mkdir build
+cd build
+cmake .. -G "Visual Studio 17 2022" -A x64
+cmake --build . --config Release
+```
+
+Alternatively, on Windows you can use the included batch files:
+```
+cd server
+generate_vs2022_project.bat  # Generate Visual Studio 2022 project files
+build_and_run_server.bat     # Build and run the server
+```
+
+#### Client Setup (Windows)
+```
+cd client
+generate_vs2022_project.bat  # Generate Visual Studio 2022 project files
+build_windows_client.bat     # Build the client
+build_and_run_client.bat     # Or build and run the client in one step
+```
+
+If you encounter CMake cache errors during the build process:
+```
+cd client
+clean_build.bat              # Clean the build directory
+generate_vs2022_project.bat  # Generate fresh project files
+```
+
+#### Client Setup (Raspberry Pi)
 cmake ..
 cmake --build . --config Release
 ```
