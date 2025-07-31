@@ -448,6 +448,13 @@ public:
             return false;
         }
         
+        // Validate frame size
+        if (rawFrame.size() != width * height * 4) {
+            std::cerr << "Invalid frame size: " << rawFrame.size() 
+                      << " bytes (expected " << width * height * 4 << " bytes)" << std::endl;
+            return false;
+        }
+        
         // Use current buffer in ring buffer
         auto& buffer = encoderBuffers[currentBufferIndex];
         
@@ -470,11 +477,12 @@ public:
         // Encode the frame
         NV_ENC_PIC_PARAMS picParams = {NV_ENC_PIC_PARAMS_VER};
         picParams.inputBuffer = mapParams.mappedResource;
-        picParams.bufferFmt = NV_ENC_BUFFER_FORMAT_ABGR;
+        picParams.bufferFmt = NV_ENC_BUFFER_FORMAT_ARGB;
         picParams.inputWidth = encodeWidth;
         picParams.inputHeight = encodeHeight;
         picParams.outputBitstream = buffer.bitstreamBuffer;
         picParams.completionEvent = nullptr;
+        picParams.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         
         // Set frame type as needed
         static int frameCount = 0;
@@ -483,9 +491,15 @@ public:
             picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
         }
         
+        // Add additional debug output
+        std::cout << "Encoding frame " << frameCount << " with dimensions " 
+                  << picParams.inputWidth << "x" << picParams.inputHeight << std::endl;
+        
         nvStatus = nvenc.nvEncEncodePicture(encoder, &picParams);
         if (nvStatus != NV_ENC_SUCCESS) {
             std::cerr << "Failed to encode picture: " << nvStatus << std::endl;
+            std::cerr << "  Input dimensions: " << picParams.inputWidth << "x" << picParams.inputHeight << std::endl;
+            std::cerr << "  Buffer format: " << picParams.bufferFmt << std::endl;
             nvenc.nvEncUnmapInputResource(encoder, mapParams.mappedResource);
             return false;
         }
@@ -600,6 +614,14 @@ private:
     }
     
   bool configureEncoderForLowLatency() {
+    // First check if the input dimensions are a multiple of 16
+    if (encodeWidth % 16 != 0 || encodeHeight % 16 != 0) {
+      std::cout << "Warning: Adjusting dimensions to be multiple of 16..." << std::endl;
+      encodeWidth = (width + 15) / 16 * 16;
+      encodeHeight = (height + 15) / 16 * 16;
+      std::cout << "New encode dimensions: " << encodeWidth << "x" << encodeHeight << std::endl;
+    }
+
     // Check if H.264 encoding is supported
     uint32_t encodeGUIDCount = 0;
     NVENCSTATUS nvStatus = nvenc.nvEncGetEncodeGUIDCount(encoder, &encodeGUIDCount);
@@ -643,10 +665,11 @@ private:
         return false;
     }
 
-    // Dynamically select a compatible preset
-    GUID selectedPresetGUID;
+    // Use the low latency preset if available, otherwise use the first available preset
+    GUID selectedPresetGUID = presetGUIDs[0];
     bool presetFound = false;
 
+    // Look for a low latency preset
     for (const auto& presetGUID : presetGUIDs) {
         NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER};
         presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
@@ -694,7 +717,7 @@ private:
     memcpy(&encodeConfig, &presetConfig.presetCfg, sizeof(encodeConfig));
 
     // Customize the config for low latency
-    encodeConfig.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+    encodeConfig.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID; // Use baseline for maximum compatibility
     encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
     encodeConfig.frameIntervalP = 1;  // Use only P-frames (no B-frames)
 
@@ -712,7 +735,7 @@ private:
 
     // Specify output in byte stream format (Annex B)
     encodeConfig.encodeCodecConfig.h264Config.outputAUD = 1;
-    encodeConfig.encodeCodecConfig.h264Config.sliceMode = 3;  // MB count
+    encodeConfig.encodeCodecConfig.h264Config.sliceMode = 0;  // Disable slice mode for simplicity
 
     // Set config pointer
     initializeParams.encodeConfig = &encodeConfig;
@@ -743,8 +766,11 @@ private:
             texDesc.ArraySize = 1;
             texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
             texDesc.SampleDesc.Count = 1;
+            texDesc.SampleDesc.Quality = 0;
             texDesc.Usage = D3D11_USAGE_DEFAULT;
             texDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+            texDesc.CPUAccessFlags = 0;
+            texDesc.MiscFlags = 0;
             
             HRESULT hr = d3d11Device->CreateTexture2D(&texDesc, nullptr, &buffer.texture);
             if (FAILED(hr)) {
@@ -758,7 +784,8 @@ private:
             registerParams.resourceToRegister = buffer.texture.Get();
             registerParams.width = encodeWidth;
             registerParams.height = encodeHeight;
-            registerParams.bufferFormat = NV_ENC_BUFFER_FORMAT_ABGR;
+            registerParams.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;
+            registerParams.bufferUsage = NV_ENC_INPUT_IMAGE;
             
             NVENCSTATUS nvStatus = nvenc.nvEncRegisterResource(encoder, &registerParams);
             if (nvStatus != NV_ENC_SUCCESS) {
