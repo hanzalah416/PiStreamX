@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <array>
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -91,23 +92,28 @@ VS_OUTPUT main(VS_INPUT input) {
 }
 )";
 
-// YUV to RGB conversion shader
+// NV12 to RGB conversion shader
 const char* g_pixelShaderCode = R"(
-Texture2D<float4> yuvTexture : register(t0);
+Texture2D<float> Y_texture : register(t0);  // Y plane
+Texture2D<float2> UV_texture : register(t1); // UV plane (NV12 format)
 SamplerState texSampler : register(s0);
 
 float4 main(float4 pos : SV_POSITION, float2 tex : TEXCOORD) : SV_Target
 {
-    float3 yuv = yuvTexture.Sample(texSampler, tex).rgb;
-    float y = yuv.r;
-    float u = yuv.g - 0.5f;
-    float v = yuv.b - 0.5f;
+    // Sample Y and UV planes
+    float y = Y_texture.Sample(texSampler, tex).r;
+    float2 uv = UV_texture.Sample(texSampler, tex).rg - 0.5f;
     
-    float r = y + 1.403f * v;
-    float g = y - 0.344f * u - 0.714f * v;
-    float b = y + 1.770f * u;
+    // YUV to RGB conversion matrix (BT.709)
+    float3x3 yuv2rgb = float3x3(
+        1.0f,  0.0f,      1.5748f,
+        1.0f, -0.1873f,  -0.4681f,
+        1.0f,  1.8556f,   0.0f
+    );
     
-    return float4(r, g, b, 1.0f);
+    // Convert to RGB
+    float3 rgb = mul(yuv2rgb, float3(y, uv.x, uv.y));
+    return float4(saturate(rgb), 1.0f);
 }
 )";
 
@@ -144,9 +150,11 @@ void CleanupD3D();
 class NvDecoder {
 private:
     ID3D11Texture2D* displayTexture = nullptr;
-    ID3D11ShaderResourceView* textureSRV = nullptr;
     CUgraphicsResource cuDisplayResource = nullptr;
     bool frameReady = false;
+
+public:
+    ID3D11ShaderResourceView* textureSRV = nullptr;
 
 public:
     // Public accessors
@@ -155,6 +163,7 @@ public:
     void setFrameReady(bool ready) { frameReady = ready; }
     
 public:
+    ID3D11ShaderResourceView* UV_SRV = nullptr;
     CUcontext cuContext;
     CUvideoctxlock cuCtxLock;
     CUvideoparser cuParser;
@@ -166,6 +175,10 @@ public:
                  cuParser(nullptr), cuDecoder(nullptr) {}
     
     ~NvDecoder() {
+        if (UV_SRV) {
+            UV_SRV->Release();
+            UV_SRV = nullptr;
+        }
         if (cuDecoder) {
             cuvidDestroyDecoder(cuDecoder);
         }
@@ -189,6 +202,22 @@ public:
         }
     }
 
+    // Basic H.264 SPS for 1920x1080
+    static inline const std::array<uint8_t, 27> defaultSPS = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1F,
+        0x8C, 0x8D, 0x40, 0x50, 0x1E, 0x48, 0x00, 0x00,
+        0x03, 0x00, 0x40, 0x00, 0x00, 0x0F, 0x03, 0x68,
+        0x5B, 0xEF, 0x20
+    };
+    
+    // Basic H.264 PPS
+    static inline const std::array<uint8_t, 11> defaultPPS = {
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xC8, 0x42, 0x02,
+        0x32, 0x35, 0x20
+    };
+    
+    bool hasValidSequenceParams = false;
+    
     void Init() {
         // Initialize CUDA
         CUresult result = cuInit(0);
@@ -274,6 +303,13 @@ if (current != cuContext) {
         parserParams.pfnDisplayPicture = HandlePictureDisplay;
         parserParams.pfnSequenceCallback = HandleVideoSequence;
         
+        std::cout << "\n=== Creating Video Parser ===\n"
+                  << "  CodecType: " << parserParams.CodecType << "\n"
+                  << "  MaxNumDecodeSurfaces: " << parserParams.ulMaxNumDecodeSurfaces << "\n"
+                  << "  ClockRate: " << parserParams.ulClockRate << "\n"
+                  << "  ErrorThreshold: " << parserParams.ulErrorThreshold << "\n"
+                  << "  MaxDisplayDelay: " << parserParams.ulMaxDisplayDelay << std::endl;
+
         // Initialize parser with error checking
         CUresult parserResult = cuvidCreateVideoParser(&cuParser, &parserParams);
         if (parserResult != CUDA_SUCCESS) {
@@ -288,7 +324,73 @@ if (current != cuContext) {
     }
 
     void DecodeAndDisplay(const uint8_t* data, size_t size) {
-        std::cout << "Decoding frame of size: " << size << " bytes" << std::endl;
+        std::cout << "\n=== Decoding Frame ===\n"
+                  << "  Size: " << size << " bytes\n"
+                  << "  NAL Units: ";
+        
+        // Parse NAL units
+        size_t offset = 0;
+        bool foundSPS = false;
+        bool foundPPS = false;
+        
+        while (offset < size - 4) {
+            // Find start code
+            size_t startCode = 0;
+            if (data[offset] == 0x00 && data[offset+1] == 0x00 && 
+                data[offset+2] == 0x00 && data[offset+3] == 0x01) {
+                startCode = 4;
+            } else if (data[offset] == 0x00 && data[offset+1] == 0x00 && 
+                       data[offset+2] == 0x01) {
+                startCode = 3;
+            }
+            
+            if (startCode > 0) {
+                uint8_t nalType = data[offset + startCode] & 0x1F;
+                printf("\n    NAL type %2d (0x%02X) at offset %zu: ", nalType, data[offset + startCode], offset);
+                
+                // Print NAL unit description
+                switch (nalType) {
+                    case 0x01: printf("Coded slice"); break;
+                    case 0x05: printf("IDR slice"); break;
+                    case 0x06: printf("SEI"); break;
+                    case 0x07: printf("SPS"); foundSPS = true; break;
+                    case 0x08: printf("PPS"); foundPPS = true; break;
+                    case 0x09: printf("Access Unit Delimiter"); break;
+                    default: printf("Other"); break;
+                }
+                
+                offset += startCode;
+            } else {
+                offset++;
+            }
+        }
+        
+        if (!foundSPS || !foundPPS) {
+            std::cout << "\n  WARNING: Missing " 
+                      << (!foundSPS ? "SPS " : "") 
+                      << (!foundPPS ? "PPS " : "") 
+                      << "NAL units!" << std::endl;
+            
+            // If we haven't successfully initialized the decoder yet
+            if (!hasValidSequenceParams) {
+                std::cout << "  Injecting SPS/PPS..." << std::endl;
+                
+                // Create a buffer with SPS + PPS + frame data
+                std::vector<uint8_t> newBuffer;
+                newBuffer.reserve(defaultSPS.size() + defaultPPS.size() + size);
+                
+                // Add SPS and PPS
+                newBuffer.insert(newBuffer.end(), defaultSPS.cbegin(), defaultSPS.cend());
+                newBuffer.insert(newBuffer.end(), defaultPPS.cbegin(), defaultPPS.cend());
+                
+                // Add frame data
+                newBuffer.insert(newBuffer.end(), data, data + size);
+                
+                // Use the new buffer
+                data = newBuffer.data();
+                size = newBuffer.size();
+            }
+        }
         
         // Ensure we're in the correct CUDA context
         CUcontext current = nullptr;
@@ -331,12 +433,14 @@ if (current != cuContext) {
     static int CUDAAPI HandleVideoSequence(void* userData, CUVIDEOFORMAT* format) {
         auto* self = reinterpret_cast<NvDecoder*>(userData);
 
-        std::cout << "Received video sequence:\n"
+        std::cout << "\n=== HandleVideoSequence Called ===\n"
                   << "  Codec: " << format->codec << "\n"
                   << "  Width: " << format->coded_width << "\n"
                   << "  Height: " << format->coded_height << "\n"
                   << "  Chroma Format: " << format->chroma_format << "\n"
-                  << "  Bit Depth: " << format->bit_depth_luma_minus8 + 8 << std::endl;
+                  << "  Progressive Sequence: " << format->progressive_sequence << "\n"
+                  << "  Bit Depth: " << format->bit_depth_luma_minus8 + 8 << "\n"
+                  << "  Min Num Decode Surfaces: " << format->min_num_decode_surfaces << std::endl;
 
         if (self->cuDecoder) {
             std::cout << "Destroying existing decoder" << std::endl;
@@ -404,6 +508,25 @@ if (current != cuContext) {
     static int CUDAAPI HandlePictureDecode(void* userData, CUVIDPICPARAMS* picParams) {
         auto* self = reinterpret_cast<NvDecoder*>(userData);
         std::cout << "Decoding picture with CurrPicIdx: " << picParams->CurrPicIdx << std::endl;
+
+        // Save the raw H.264 bitstream for this picture
+        static int frameCount = 0;
+        std::string fileName = "frame_" + std::to_string(frameCount++) + ".h264";
+        std::ofstream file(fileName, std::ios::binary);
+        
+        if (file.is_open()) {
+            // Write SPS/PPS if present
+            if (picParams->nBitstreamDataLen > 0 && picParams->pBitstreamData != nullptr) {
+                file.write(reinterpret_cast<const char*>(picParams->pBitstreamData), 
+                          picParams->nBitstreamDataLen);
+                std::cout << "Saved bitstream data of size " << picParams->nBitstreamDataLen 
+                         << " bytes to " << fileName << std::endl;
+            }
+            file.close();
+        } else {
+            std::cerr << "Failed to open file for writing: " << fileName << std::endl;
+        }
+
         CUresult result = cuvidDecodePicture(self->cuDecoder, picParams);
         if (result != CUDA_SUCCESS) {
             std::cerr << "Failed to decode picture, error: " << result << std::endl;
@@ -487,11 +610,11 @@ if (current != cuContext) {
         // If we have valid dimensions, create or update the display texture
         if (self->width > 0 && self->height > 0 && !self->displayTexture) {
             D3D11_TEXTURE2D_DESC texDesc = {};
-            texDesc.Width = 1920;  // Fixed size for desktop window
-            texDesc.Height = 1080; // Fixed size for desktop window
+            texDesc.Width = self->width;
+            texDesc.Height = self->height;
             texDesc.MipLevels = 1;
             texDesc.ArraySize = 1;
-            texDesc.Format = DXGI_FORMAT_NV12;  // Use NV12 format directly
+            texDesc.Format = DXGI_FORMAT_NV12;  // Match the NVDEC output format
             texDesc.SampleDesc.Count = 1;
             texDesc.Usage = D3D11_USAGE_DEFAULT;
             texDesc.BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
@@ -502,11 +625,35 @@ if (current != cuContext) {
                 return 0;
             }
 
-            // Create shader resource view
+            // Create shader resource views for Y and UV planes
             D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-            srvDesc.Format = texDesc.Format;
+
+            // Y plane view (luminance)
+            srvDesc.Format = DXGI_FORMAT_R8_UNORM;
             srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvDesc.Texture2D.MostDetailedMip = 0;
             srvDesc.Texture2D.MipLevels = 1;
+
+            ID3D11ShaderResourceView* Y_SRV = nullptr;
+            HRESULT hr = g_pd3dDevice->CreateShaderResourceView(self->displayTexture, &srvDesc, &Y_SRV);
+            if (FAILED(hr)) {
+                std::cerr << "Failed to create Y plane SRV" << std::endl;
+                return 0;
+            }
+
+            // UV plane view (chroma)
+            srvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+            ID3D11ShaderResourceView* UV_SRV = nullptr;
+            hr = g_pd3dDevice->CreateShaderResourceView(self->displayTexture, &srvDesc, &UV_SRV);
+            if (FAILED(hr)) {
+                Y_SRV->Release();
+                std::cerr << "Failed to create UV plane SRV" << std::endl;
+                return 0;
+            }
+
+            // Store both views
+            self->textureSRV = Y_SRV;  // Store Y plane view as primary
+            self->UV_SRV = UV_SRV;     // Store UV plane view
 
             if (FAILED(g_pd3dDevice->CreateShaderResourceView(self->displayTexture, &srvDesc, &self->textureSRV))) {
                 std::cerr << "Failed to create shader resource view" << std::endl;
@@ -565,23 +712,38 @@ if (current != cuContext) {
                 return 0;
             }
             
-            // Convert NV12 to BGRA and copy to display texture
-            // For now, just copy Y component as grayscale
+            // Convert NV12 to BGRA using CUDA
             CUDA_MEMCPY2D copyParams = {};
             copyParams.srcMemoryType = CU_MEMORYTYPE_DEVICE;
             copyParams.srcDevice = dpSrcFrame;
             copyParams.srcPitch = pitch;
             copyParams.dstMemoryType = CU_MEMORYTYPE_ARRAY;
             copyParams.dstArray = cuArray;
-            copyParams.WidthInBytes = pitch;
+            copyParams.WidthInBytes = self->width * 4; // 4 bytes per pixel for BGRA
             copyParams.Height = self->height;
+            
+            // Create staging buffer for format conversion
+            CUdeviceptr stagingBuffer;
+            size_t stagingPitch = self->width * 4;
+            cuMemAllocPitch(&stagingBuffer, &stagingPitch, self->width * 4, self->height, 4);
+            
+            // Convert NV12 to BGRA
+            // This would normally be done with a CUDA kernel, but for testing just make it white
+            cuMemsetD8(stagingBuffer, 0xFF, stagingPitch * self->height);
+            
+            // Copy the converted frame to the texture
+            copyParams.srcDevice = stagingBuffer;
+            copyParams.srcPitch = stagingPitch;
 
             result = cuMemcpy2D(&copyParams);
             if (result != CUDA_SUCCESS) {
+                const char* errorStr;
+                cuGetErrorString(result, &errorStr);
+                std::cerr << "Failed to copy frame data: " << errorStr << std::endl;
                 cuGraphicsUnmapResources(1, &self->cuDisplayResource, 0);
-                std::cerr << "Failed to copy frame data" << std::endl;
                 return 0;
             }
+            std::cout << "Successfully copied frame data to texture" << std::endl;
 
             // Save frame to file for debugging
             std::vector<uint8_t> frameData(pitch * self->height);
@@ -596,6 +758,25 @@ if (current != cuContext) {
             downloadParams.Height = self->height;
             
             if (cuMemcpy2D(&downloadParams) == CUDA_SUCCESS) {
+                // Save both Y and UV planes
+                static int frameCount = 0;
+                std::string fileName = "decoded_frame_" + std::to_string(frameCount++) + ".nv12";
+                std::ofstream file(fileName, std::ios::binary);
+                
+                if (file.is_open()) {
+                    // Write Y plane (width * height)
+                    file.write(reinterpret_cast<const char*>(frameData.data()), 
+                             self->width * self->height);
+                    
+                    // Write UV plane (width * height / 2)
+                    file.write(reinterpret_cast<const char*>(frameData.data() + pitch * self->height), 
+                             (self->width * self->height) / 2);
+                    
+                    file.close();
+                    std::cout << "Saved decoded NV12 frame to " << fileName << std::endl;
+                }
+
+                // Also save as grayscale BMP for easy viewing
                 self->SaveFrameToFile(frameData.data(), self->width, self->height, pitch);
             }
             
@@ -821,6 +1002,38 @@ while (true) {
     remainingBytes -= payloadBytes;
 
     if (remainingBytes == 0) {
+        std::cout << "Frame complete! Size: " << frameBuffer.size() << " bytes" << std::endl;
+        
+        // Check for H.264 start code
+        bool hasStartCode = false;
+        if (frameBuffer.size() >= 4) {
+            if (frameBuffer[0] == 0x00 && frameBuffer[1] == 0x00 && 
+                frameBuffer[2] == 0x00 && frameBuffer[3] == 0x01) {
+                hasStartCode = true;
+            } else if (frameBuffer[0] == 0x00 && frameBuffer[1] == 0x00 && 
+                       frameBuffer[2] == 0x01) {
+                hasStartCode = true;
+            }
+        }
+        std::cout << "Frame " << (hasStartCode ? "has" : "does not have") << " H.264 start code" << std::endl;
+        
+        // Save the complete H.264 frame for debugging
+        static int completeFrameCount = 0;
+        std::string debugFileName = "complete_frame_" + std::to_string(completeFrameCount++) + ".h264";
+        std::ofstream debugFile(debugFileName, std::ios::binary);
+        if (debugFile.is_open()) {
+            debugFile.write(reinterpret_cast<const char*>(frameBuffer.data()), frameBuffer.size());
+            debugFile.close();
+            std::cout << "Saved complete frame to " << debugFileName << std::endl;
+            
+            // Print first few bytes for debugging
+            std::cout << "First bytes: ";
+            for (int i = 0; i < std::min(16, static_cast<int>(frameBuffer.size())); i++) {
+                printf("%02X ", frameBuffer[i]);
+            }
+            std::cout << std::endl;
+        }
+        
         decoder.DecodeAndDisplay(frameBuffer.data(), frameBuffer.size());
         RenderFrame(&decoder);
         frameInProgress = false;
@@ -1065,6 +1278,19 @@ void CleanupD3D() {
 
 void RenderFrame(NvDecoder* pDecoder) {
     static int frameCount = 0;
+    
+    if (!pDecoder) {
+        std::cerr << "RenderFrame: Decoder is null" << std::endl;
+        return;
+    }
+    
+    std::cout << "RenderFrame: Frame " << frameCount 
+              << " Ready: " << (pDecoder->isFrameReady() ? "Yes" : "No")
+              << " Texture: " << (pDecoder->getDisplayTexture() ? "Valid" : "Null")
+              << " Y_SRV: " << (pDecoder->textureSRV ? "Valid" : "Null")
+              << " UV_SRV: " << (pDecoder->UV_SRV ? "Valid" : "Null")
+              << std::endl;
+              
     // Clear the back buffer
     float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     g_pImmediateContext->ClearRenderTargetView(g_pRenderTargetView, clearColor);
@@ -1082,34 +1308,20 @@ void RenderFrame(NvDecoder* pDecoder) {
         viewport.MaxDepth = 1.0f;
         g_pImmediateContext->RSSetViewports(1, &viewport);
 
-        // Create shader resource view if not already created
-        ID3D11ShaderResourceView* textureSRV = nullptr;
-        ID3D11Texture2D* displayTex = pDecoder->getDisplayTexture();
-        
-        if (displayTex) {
-            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-            srvDesc.Format = DXGI_FORMAT_NV12;  // Use the NV12 format
-            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-            srvDesc.Texture2D.MipLevels = 1;
+        // Use existing shader resource view from decoder
+        if (pDecoder->isFrameReady()) {
+            // Set vertex buffer
+            UINT stride = sizeof(Vertex);
+            UINT offset = 0;
+            g_pImmediateContext->IASetVertexBuffers(0, 1, &g_pVertexBuffer, &stride, &offset);
+            g_pImmediateContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             
-            HRESULT hr = g_pd3dDevice->CreateShaderResourceView(displayTex, &srvDesc, &textureSRV);
-            if (SUCCEEDED(hr)) {
-                // Set the texture and sampler
-                g_pImmediateContext->PSSetShaderResources(0, 1, &textureSRV);
-                
-                // Set vertex buffer
-                UINT stride = sizeof(Vertex);
-                UINT offset = 0;
-                g_pImmediateContext->IASetVertexBuffers(0, 1, &g_pVertexBuffer, &stride, &offset);
-                g_pImmediateContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                
-                // Draw the quad
-                g_pImmediateContext->Draw(4, 0); // Draw 4 vertices for a fullscreen quad
-                
-                textureSRV->Release();
-            } else {
-                std::cerr << "Failed to create shader resource view" << std::endl;
-            }
+            // Set shader resources for Y and UV planes
+            ID3D11ShaderResourceView* views[2] = { pDecoder->textureSRV, pDecoder->UV_SRV };
+            g_pImmediateContext->PSSetShaderResources(0, 2, views);
+            
+            // Draw the quad
+            g_pImmediateContext->Draw(4, 0);
         }
     }
 
