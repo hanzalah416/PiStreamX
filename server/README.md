@@ -1,4 +1,4 @@
-# PiPlayNow: Ultra-Low-Latency Screen Capture and Streaming
+# piStreamX: Ultra-Low-Latency Screen Capture and Streaming
 
 A high-performance, low-latency screen capture and streaming system optimized for NVIDIA GPUs, using hardware-accelerated encoding for minimal processing overhead and latency.
 

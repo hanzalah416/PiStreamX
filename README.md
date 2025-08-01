@@ -1,6 +1,6 @@
-# PiPlayNow
+# piStreamX
 
-PiPlayNow is a low-latency game streaming solution designed to enable seamless gameplay experiences across devices. This project demonstrates a complete end-to-end system for streaming games from a high-performance PC to a lightweight client device, such as a Raspberry Pi. Leveraging advanced video encoding and decoding technologies, PiPlayNow ensures smooth and responsive gameplay even on resource-constrained devices.
+piStreamX is a low-latency game streaming solution designed to enable seamless gameplay experiences across devices. This project demonstrates a complete end-to-end system for streaming games from a high-performance PC to a lightweight client device, such as a Raspberry Pi. Leveraging advanced video encoding and decoding technologies, piStreamX ensures smooth and responsive gameplay even on resource-constrained devices.
 
 ## Features
 
@@ -66,7 +66,7 @@ The client receives the encoded frames, decodes them using hardware-accelerated 
    ```
 3. Run the server executable:
    ```
-   server/build/Release/piplaynow_server.exe
+   server/build/Release/piStreamX_server.exe
    ```
 
 ### Client
@@ -77,11 +77,11 @@ The client receives the encoded frames, decodes them using hardware-accelerated 
    ```
 2. Run the client executable:
    ```
-   client/build/Release/piplaynow_client.exe <server_ip> <port>
+   client/build/Release/piStreamX_client.exe <server_ip> <port>
    ```
 
 ## Use Case
-PiPlayNow is ideal for scenarios where a high-performance gaming PC streams games to a lightweight client device, such as a Raspberry Pi. This setup allows users to enjoy high-quality gaming experiences on devices that lack the computational power to run modern games natively.
+piStreamX is ideal for scenarios where a high-performance gaming PC streams games to a lightweight client device, such as a Raspberry Pi. This setup allows users to enjoy high-quality gaming experiences on devices that lack the computational power to run modern games natively.
 
 ## Future Work
 - Add support for additional video codecs (e.g., HEVC).

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
-project(PiPlayNow)
+project(piStreamX)
 
 # Set C++ standard
 set(CMAKE_CXX_STANDARD 17)
@@ -26,12 +26,12 @@ if(WIN32)
     link_directories("C:/Program Files (x86)/Windows Kits/10/Lib/10.0.22621.0/um/x64")
     
     # Server executable
-    add_executable(piplaynow_server 
+    add_executable(piStreamX_server 
         main.cpp
     )
     
     # Link libraries
-    target_link_libraries(piplaynow_server
+    target_link_libraries(piStreamX_server
         d3d11.lib
         dxgi.lib
         ws2_32.lib
@@ -41,7 +41,7 @@ if(WIN32)
     )
     
     # Define preprocessor macros
-    target_compile_definitions(piplaynow_server PRIVATE
+    target_compile_definitions(piStreamX_server PRIVATE
         WIN32_LEAN_AND_MEAN
         NOMINMAX  # Prevent Windows from defining min/max macros
         _CRT_SECURE_NO_WARNINGS  # Disable warnings about unsafe functions
@@ -49,7 +49,7 @@ if(WIN32)
 endif()
 
 # Install target
-install(TARGETS piplaynow_server DESTINATION bin)
+install(TARGETS piStreamX_server DESTINATION bin)
 
 # Create logs directory
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/logs)

@@ -1,5 +1,5 @@
 /*
-* PiPlayNow - Low Latency Screen Capture and Encoding
+* piStreamX - Low Latency Screen Capture and Encoding
 * Based on NVIDIA Video Codec SDK examples
 */
 
@@ -1138,7 +1138,7 @@ public:
 };
 
 int main() {
-    std::cout << "PiPlayNow Low Latency Screen Capture Server" << std::endl;
+    std::cout << "piStreamX Low Latency Screen Capture Server" << std::endl;
     std::cout << "==========================================" << std::endl;
     
     // Initialize telemetry

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
-project(PiPlayNow)
+project(piStreamX)
 
 # Set C++ standard
 set(CMAKE_CXX_STANDARD 17)
@@ -22,12 +22,12 @@ if(WIN32)
     link_directories("C:/Program Files (x86)/Windows Kits/10/Lib/10.0.22621.0/um/x64")
     
     # Client executable
-    add_executable(piplaynow_client 
+    add_executable(piStreamX_client 
         main.cpp
     )
     
     # Link libraries
-    target_link_libraries(piplaynow_client
+    target_link_libraries(piStreamX_client
         d3d11.lib
         dxgi.lib
         ws2_32.lib
@@ -38,7 +38,7 @@ if(WIN32)
     )
     
     # Define preprocessor macros
-    target_compile_definitions(piplaynow_client PRIVATE
+    target_compile_definitions(piStreamX_client PRIVATE
         WIN32_LEAN_AND_MEAN
         NOMINMAX  # Prevent Windows from defining min/max macros
         _CRT_SECURE_NO_WARNINGS  # Disable warnings about unsafe functions
@@ -57,13 +57,13 @@ if(UNIX AND NOT APPLE)
     # include_directories(${FFMPEG_INCLUDE_DIRS})
     
     # Client executable for Linux
-    add_executable(piplaynow_client 
+    add_executable(piStreamX_client 
         main.cpp
         decoder.cpp
     )
     
     # Link libraries
-    target_link_libraries(piplaynow_client
+    target_link_libraries(piStreamX_client
         ${SDL2_LIBRARIES}
         # ${FFMPEG_LIBRARIES}
         pthread
@@ -71,7 +71,7 @@ if(UNIX AND NOT APPLE)
 endif()
 
 # Install target
-install(TARGETS piplaynow_client DESTINATION bin)
+install(TARGETS piStreamX_client DESTINATION bin)
 
 # Create logs directory in build folder
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/logs)

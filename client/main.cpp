@@ -1,4 +1,4 @@
-// nvdec_d3d11_client.cpp
+// main.cpp
 // A working UDP-based client for receiving H.264 frames, decoding with NVDEC, and displaying via Direct3D11.
 
 #include <winsock2.h>
@@ -1098,7 +1098,7 @@ HWND InitWindow(HINSTANCE hInstance) {
                        "NVDECClientWindow", NULL };
     RegisterClassExA(&wc);
     // Create window with default size of 1920x1080
-    HWND hWnd = CreateWindowA(wc.lpszClassName, "PiPlayNow Client",
+    HWND hWnd = CreateWindowA(wc.lpszClassName, "PiStreamX Client",
                               WS_OVERLAPPEDWINDOW, 100, 100, 1920, 1080,
                               NULL, NULL, wc.hInstance, NULL);
     ShowWindow(hWnd, SW_SHOWDEFAULT);
