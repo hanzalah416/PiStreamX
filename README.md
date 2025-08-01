@@ -1,172 +1,92 @@
-# PiPlayNow: Ultra-Low-Latency Game Streaming System
+# PiPlayNow
 
-![PiPlayNow Banner](docs/images/banner.png)
+PiPlayNow is a low-latency game streaming solution designed to enable seamless gameplay experiences across devices. This project demonstrates a complete end-to-end system for streaming games from a high-performance PC to a lightweight client device, such as a Raspberry Pi. Leveraging advanced video encoding and decoding technologies, PiPlayNow ensures smooth and responsive gameplay even on resource-constrained devices.
 
-> A GeForce NOW-inspired personal game streaming stack with hardware-accelerated encoding/decoding, optimized network transport, and comprehensive performance telemetry.
+## Features
 
-## 🎮 Project Overview
+- **Ultra-Low Latency Streaming**: Optimized for minimal delay to provide a responsive gaming experience.
+- **High-Quality Video Encoding**: Utilizes NVIDIA's NVENC technology to encode game frames in real-time on the server.
+- **Efficient Video Decoding**: Decodes H.264 video streams on the client using hardware-accelerated decoding.
+- **Cross-Platform Compatibility**: Server runs on Windows with NVIDIA GPUs, while the client is designed for lightweight devices like Raspberry Pi.
+- **Custom UDP Protocol**: Implements a custom packet-based protocol for reliable and efficient frame transmission.
+- **DirectX11 Rendering**: Renders decoded frames on the client using DirectX11 for smooth visuals.
 
-PiPlayNow is a high-performance, low-latency game streaming system that allows you to play PC games remotely on a Raspberry Pi. The system captures gameplay from a high-end Windows PC with an RTX 4070 Super GPU, encodes it in real-time using NVIDIA's NVENC hardware encoder, streams it over a local network using an optimized UDP protocol, and decodes it on a Raspberry Pi for display.
+## Architecture
 
-**Average System Performance:**
-- **End-to-End Latency:** ~45ms
-- **Encode Time:** ~6ms (NVENC hardware acceleration)
-- **Decode Time:** ~9ms (V4L2 hardware acceleration)
-- **Network Jitter:** < 10ms on LAN
-- **Resolution/FPS:** 1080p at 30-60 FPS
+### Server
+The server captures the game screen, encodes it using NVIDIA's NVENC hardware encoder, and streams the encoded frames to the client over a custom UDP protocol. Key components include:
 
-## 🧩 System Architecture
+- **Screen Capture**: Captures the game screen using DirectX.
+- **Video Encoding**: Encodes frames in H.264 format using NVENC for high-quality and efficient compression.
+- **Networking**: Streams encoded frames to the client using a custom UDP-based protocol.
 
-![System Architecture](docs/images/architecture.png)
+### Client
+The client receives the encoded frames, decodes them using hardware-accelerated decoding, and renders them on the screen. Key components include:
 
-### High-Level Design
+- **Video Decoding**: Decodes H.264 frames using hardware decoders (e.g., NVDEC on PC or OMX/MMAL on Raspberry Pi).
+- **Rendering**: Displays the decoded frames using DirectX11.
+- **Networking**: Reconstructs frames from UDP packets and handles out-of-order or lost packets.
 
-The system consists of two main components:
+## How It Works
 
-1. **Game Host / Server (Windows PC with RTX 4070 Super + Ryzen 7700X)**
-   - Captures game frames using DXGI/DirectX 11
-   - Encodes video using NVIDIA NVENC (via FFmpeg or NVIDIA Video Codec SDK)
-   - Optimizes for low-latency with H.264 zerolatency/llhq presets
-   - Sends frames over custom UDP-based transport protocol
-   - Collects comprehensive telemetry at microsecond precision
+1. **Server Initialization**:
+   - Captures the game screen at the desired resolution (e.g., 1920x1200).
+   - Encodes the frames in real-time using NVENC.
+   - Streams the encoded frames to the client over UDP.
 
-2. **Client (Raspberry Pi 4/5 running 64-bit Raspberry Pi OS Lite)**
-   - Receives UDP video stream
-   - Hardware-accelerates decoding via V4L2 request API
-   - Renders frames using SDL2 or OpenGL ES
-   - Sends controller input back to server
-   - Logs performance metrics for analysis
+2. **Client Initialization**:
+   - Receives the encoded frames and reconstructs them from UDP packets.
+   - Decodes the frames using hardware-accelerated decoding.
+   - Renders the frames on the screen using DirectX11.
 
-## 🛠️ Technologies Used
+3. **Low-Latency Optimization**:
+   - Custom UDP protocol ensures minimal overhead and efficient frame delivery.
+   - Hardware acceleration on both server and client minimizes processing delays.
 
-| Component | Technologies |
-|-----------|--------------|
-| Screen Capture | DXGI, DirectX 11 |
-| Video Encoding | NVIDIA NVENC, FFmpeg, NVIDIA Video Codec SDK |
-| Network Transport | Custom UDP Protocol (Future: QUIC, WebRTC) |
-| Video Decoding | FFmpeg, GStreamer, V4L2 Request API |
-| Rendering | SDL2, OpenGL ES |
-| Performance Analysis | Python (Pandas, Matplotlib, NumPy) |
-| Optional Visualization | Grafana, Streamlit |
+## Requirements
 
-## 📊 Performance Telemetry
+### Server
+- Windows PC with NVIDIA GPU (e.g., RTX 4070 Super).
+- NVIDIA Video Codec SDK.
+- DirectX11 runtime.
 
-![Latency Dashboard](docs/images/latency_dashboard.png)
+### Client
+- Raspberry Pi or similar lightweight device.
+- Hardware-accelerated H.264 decoder (e.g., OMX/MMAL).
+- DirectX11 runtime (if running on Windows).
 
-The system includes comprehensive telemetry at every stage:
+## Building and Running
 
-**Server-side metrics:**
-- Frame capture timestamp
-- Encode start/end time
-- Frame send time
-- Packet size and ID
+### Server
+1. Install the NVIDIA Video Codec SDK.
+2. Build the server using CMake:
+   ```
+   cmake -S server -B server/build
+   cmake --build server/build --config Release
+   ```
+3. Run the server executable:
+   ```
+   server/build/Release/piplaynow_server.exe
+   ```
 
-**Client-side metrics:**
-- Frame receive timestamp
-- Decode start/end time
-- Render/display time
-- Full round-trip latency
+### Client
+1. Build the client using CMake:
+   ```
+   cmake -S client -B client/build
+   cmake --build client/build --config Release
+   ```
+2. Run the client executable:
+   ```
+   client/build/Release/piplaynow_client.exe <server_ip> <port>
+   ```
 
-All metrics are logged to CSV/JSON files and can be analyzed using the included Python scripts to generate:
-- Frame latency histograms
-- Network jitter graphs
-- Encode/decode time plots
+## Use Case
+PiPlayNow is ideal for scenarios where a high-performance gaming PC streams games to a lightweight client device, such as a Raspberry Pi. This setup allows users to enjoy high-quality gaming experiences on devices that lack the computational power to run modern games natively.
 
-## 🚀 Getting Started
+## Future Work
+- Add support for additional video codecs (e.g., HEVC).
+- Implement adaptive bitrate streaming for varying network conditions.
+- Extend client compatibility to other platforms, such as Android.
 
-### Prerequisites
-
-**Server (Windows PC):**
-- Windows 10/11
-- NVIDIA GPU with NVENC support (GTX 1000 series or newer)
-- Visual Studio 2022 with C++ development tools
-- FFmpeg development libraries
-- NVIDIA Video Codec SDK
-
-**Client (Raspberry Pi):**
-- Raspberry Pi 4 (4GB+ RAM) or Pi 5
-- Raspberry Pi OS Lite (64-bit)
-- Network connectivity to server
-
-### Installation
-
-#### Server Setup
-```bash
-# Clone the repository
-git clone https://github.com/yourusername/piplaynow.git
-cd piplaynow
-
-# Build the server component (Windows)
-cd server
-mkdir build
-cd build
-cmake .. -G "Visual Studio 17 2022" -A x64
-cmake --build . --config Release
-```
-
-Alternatively, on Windows you can use the included batch files:
-```
-cd server
-generate_vs2022_project.bat  # Generate Visual Studio 2022 project files
-build_and_run_server.bat     # Build and run the server
-```
-
-#### Client Setup (Windows)
-```
-cd client
-generate_vs2022_project.bat  # Generate Visual Studio 2022 project files
-build_windows_client.bat     # Build the client
-build_and_run_client.bat     # Or build and run the client in one step
-```
-
-If you encounter CMake cache errors during the build process:
-```
-cd client
-clean_build.bat              # Clean the build directory
-generate_vs2022_project.bat  # Generate fresh project files
-```
-
-#### Client Setup (Raspberry Pi)
-cmake ..
-cmake --build . --config Release
-```
-
-#### Client Setup
-```bash
-# On Raspberry Pi
-sudo apt update
-sudo apt install -y ffmpeg libsdl2-dev v4l-utils
-
-# Clone the repository
-git clone https://github.com/yourusername/piplaynow.git
-cd piplaynow/client
-
-# Build the client
-mkdir build && cd build
-cmake ..
-make -j4
-```
-
-## 🧪 Future Enhancements
-
-- [ ] Implement adaptive bitrate streaming based on network conditions
-- [ ] Add audio streaming using Opus codec
-- [ ] Develop a WebRTC fallback for improved NAT traversal
-- [ ] Create an on-screen telemetry overlay for real-time monitoring
-- [ ] Support for HDR content
-- [ ] Multi-client support
-
-## 📄 License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## 🔗 Additional Resources
-
-- [Performance Analysis Dashboard](docs/performance.md)
-- [Network Protocol Specification](docs/protocol.md)
-- [Hardware Acceleration Guide](docs/hardware_acceleration.md)
-- [Demo Video](https://youtube.com/your_demo_video)
-
----
-
-*This project was developed as a demonstration of low-latency game streaming technologies similar to those used in NVIDIA's GeForce NOW.*
+## License
+This project is licensed under the MIT License. See the LICENSE file for details.

@@ -202,15 +202,15 @@ public:
         }
     }
 
-    // Basic H.264 SPS for 1920x1080
-    static inline const std::array<uint8_t, 27> defaultSPS = {
+    // H.264 SPS for 1920x1200 (to match server output)
+    static inline const std::array<uint8_t, 28> defaultSPS = {
         0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1F,
-        0x8C, 0x8D, 0x40, 0x50, 0x1E, 0x48, 0x00, 0x00,
-        0x03, 0x00, 0x40, 0x00, 0x00, 0x0F, 0x03, 0x68,
-        0x5B, 0xEF, 0x20
+        0x8C, 0x8D, 0x40, 0x78, 0x02, 0xD9, 0x00, 0x00,
+        0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x28,
+        0x8F, 0x16, 0x2D, 0x9A
     };
     
-    // Basic H.264 PPS
+    // H.264 PPS for 1920x1200
     static inline const std::array<uint8_t, 11> defaultPPS = {
         0x00, 0x00, 0x00, 0x01, 0x68, 0xC8, 0x42, 0x02,
         0x32, 0x35, 0x20
@@ -291,13 +291,13 @@ if (current != cuContext) {
         return;
     }
 }
-        // Create the video parser
+        // Create the video parser with proper display parameters
         CUVIDPARSERPARAMS parserParams = {};
         parserParams.CodecType = cudaVideoCodec_H264;
         parserParams.ulMaxNumDecodeSurfaces = 8;
         parserParams.ulClockRate = 1000;
         parserParams.ulErrorThreshold = 100;
-        parserParams.ulMaxDisplayDelay = 1;  // Minimize display latency
+        parserParams.ulMaxDisplayDelay = 4;  // Allow more buffering for display
         parserParams.pUserData = this;
         parserParams.pfnDecodePicture = HandlePictureDecode;
         parserParams.pfnDisplayPicture = HandlePictureDisplay;
@@ -371,25 +371,26 @@ if (current != cuContext) {
                       << (!foundPPS ? "PPS " : "") 
                       << "NAL units!" << std::endl;
             
-            // If we haven't successfully initialized the decoder yet
-            if (!hasValidSequenceParams) {
-                std::cout << "  Injecting SPS/PPS..." << std::endl;
-                
-                // Create a buffer with SPS + PPS + frame data
-                std::vector<uint8_t> newBuffer;
-                newBuffer.reserve(defaultSPS.size() + defaultPPS.size() + size);
-                
-                // Add SPS and PPS
-                newBuffer.insert(newBuffer.end(), defaultSPS.cbegin(), defaultSPS.cend());
-                newBuffer.insert(newBuffer.end(), defaultPPS.cbegin(), defaultPPS.cend());
-                
-                // Add frame data
-                newBuffer.insert(newBuffer.end(), data, data + size);
-                
-                // Use the new buffer
-                data = newBuffer.data();
-                size = newBuffer.size();
-            }
+            // Inject SPS/PPS with correct 1920x1200 resolution
+            std::cout << "  Injecting SPS/PPS for 1920x1200..." << std::endl;
+            
+            // Create a buffer with SPS + PPS + frame data
+            std::vector<uint8_t> newBuffer;
+            newBuffer.reserve(defaultSPS.size() + defaultPPS.size() + size);
+            
+            // Add SPS and PPS
+            newBuffer.insert(newBuffer.end(), defaultSPS.cbegin(), defaultSPS.cend());
+            newBuffer.insert(newBuffer.end(), defaultPPS.cbegin(), defaultPPS.cend());
+            
+            // Add frame data
+            newBuffer.insert(newBuffer.end(), data, data + size);
+            
+            // Use the new buffer
+            data = newBuffer.data();
+            size = newBuffer.size();
+            
+            std::cout << "  Injected " << (defaultSPS.size() + defaultPPS.size()) 
+                      << " bytes of SPS/PPS, total size now: " << size << " bytes" << std::endl;
         }
         
         // Ensure we're in the correct CUDA context
@@ -507,7 +508,8 @@ if (current != cuContext) {
 
     static int CUDAAPI HandlePictureDecode(void* userData, CUVIDPICPARAMS* picParams) {
         auto* self = reinterpret_cast<NvDecoder*>(userData);
-        std::cout << "Decoding picture with CurrPicIdx: " << picParams->CurrPicIdx << std::endl;
+        std::cout << "=== Decoding picture with CurrPicIdx: " << picParams->CurrPicIdx 
+                  << " ===\n" << std::endl;
 
         // Save the raw H.264 bitstream for this picture
         static int frameCount = 0;
@@ -515,24 +517,35 @@ if (current != cuContext) {
         std::ofstream file(fileName, std::ios::binary);
         
         if (file.is_open()) {
-            // Write SPS/PPS if present
+            // Always write SPS and PPS first
+            file.write(reinterpret_cast<const char*>(defaultSPS.data()), defaultSPS.size());
+            file.write(reinterpret_cast<const char*>(defaultPPS.data()), defaultPPS.size());
+            
+            // Then write the frame data
             if (picParams->nBitstreamDataLen > 0 && picParams->pBitstreamData != nullptr) {
                 file.write(reinterpret_cast<const char*>(picParams->pBitstreamData), 
                           picParams->nBitstreamDataLen);
-                std::cout << "Saved bitstream data of size " << picParams->nBitstreamDataLen 
-                         << " bytes to " << fileName << std::endl;
+                std::cout << "Saved complete frame with SPS/PPS (" 
+                         << (defaultSPS.size() + defaultPPS.size()) << " bytes) + "
+                         << "bitstream data (" << picParams->nBitstreamDataLen 
+                         << " bytes) to " << fileName << std::endl;
             }
             file.close();
         } else {
             std::cerr << "Failed to open file for writing: " << fileName << std::endl;
         }
 
+        // Decode the picture
+        std::cout << "Calling cuvidDecodePicture..." << std::endl;
         CUresult result = cuvidDecodePicture(self->cuDecoder, picParams);
         if (result != CUDA_SUCCESS) {
-            std::cerr << "Failed to decode picture, error: " << result << std::endl;
+            const char* errorStr;
+            cuGetErrorString(result, &errorStr);
+            std::cerr << "Failed to decode picture, error: " << result 
+                      << " (" << errorStr << ")" << std::endl;
             return 0;
         }
-        std::cout << "Successfully decoded picture" << std::endl;
+        std::cout << "Successfully decoded picture - display callback should be triggered soon" << std::endl;
         return 1;
     }
 
@@ -614,10 +627,10 @@ if (current != cuContext) {
             texDesc.Height = self->height;
             texDesc.MipLevels = 1;
             texDesc.ArraySize = 1;
-            texDesc.Format = DXGI_FORMAT_NV12;  // Match the NVDEC output format
+            texDesc.Format = DXGI_FORMAT_NV12;  // Keep NV12 format from decoder
             texDesc.SampleDesc.Count = 1;
             texDesc.Usage = D3D11_USAGE_DEFAULT;
-            texDesc.BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
+            texDesc.BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
 
             if (FAILED(g_pd3dDevice->CreateTexture2D(&texDesc, nullptr, &self->displayTexture))) {
                 std::cerr << "Failed to create display texture" << std::endl;
@@ -651,15 +664,12 @@ if (current != cuContext) {
                 return 0;
             }
 
-            // Store both views
-            self->textureSRV = Y_SRV;  // Store Y plane view as primary
+            // Store both views and increment their reference counts
+            self->textureSRV = Y_SRV;  // Store Y plane view
             self->UV_SRV = UV_SRV;     // Store UV plane view
-
-            if (FAILED(g_pd3dDevice->CreateShaderResourceView(self->displayTexture, &srvDesc, &self->textureSRV))) {
-                std::cerr << "Failed to create shader resource view" << std::endl;
-                cuvidUnmapVideoFrame(self->cuDecoder, dpSrcFrame);
-                return 0;
-            }
+            
+            // Don't create another SRV - we already have both Y and UV views
+            std::cout << "Created texture views - Y: " << Y_SRV << " UV: " << UV_SRV << std::endl;
 
             // Register the texture with CUDA
             IDXGIDevice* dxgiDevice = nullptr;
@@ -712,28 +722,30 @@ if (current != cuContext) {
                 return 0;
             }
             
-            // Convert NV12 to BGRA using CUDA
+            // Copy Y plane (Luma)
             CUDA_MEMCPY2D copyParams = {};
             copyParams.srcMemoryType = CU_MEMORYTYPE_DEVICE;
             copyParams.srcDevice = dpSrcFrame;
             copyParams.srcPitch = pitch;
             copyParams.dstMemoryType = CU_MEMORYTYPE_ARRAY;
             copyParams.dstArray = cuArray;
-            copyParams.WidthInBytes = self->width * 4; // 4 bytes per pixel for BGRA
+            copyParams.WidthInBytes = self->width;  // One byte per pixel for Y
             copyParams.Height = self->height;
             
-            // Create staging buffer for format conversion
-            CUdeviceptr stagingBuffer;
-            size_t stagingPitch = self->width * 4;
-            cuMemAllocPitch(&stagingBuffer, &stagingPitch, self->width * 4, self->height, 4);
+            result = cuMemcpy2D(&copyParams);
+            if (result != CUDA_SUCCESS) {
+                const char* errorStr;
+                cuGetErrorString(result, &errorStr);
+                std::cerr << "Failed to copy Y plane: " << errorStr << std::endl;
+                cuGraphicsUnmapResources(1, &self->cuDisplayResource, 0);
+                return 0;
+            }
             
-            // Convert NV12 to BGRA
-            // This would normally be done with a CUDA kernel, but for testing just make it white
-            cuMemsetD8(stagingBuffer, 0xFF, stagingPitch * self->height);
-            
-            // Copy the converted frame to the texture
-            copyParams.srcDevice = stagingBuffer;
-            copyParams.srcPitch = stagingPitch;
+            // Copy UV plane (Chroma)
+            copyParams.srcDevice = dpSrcFrame + (pitch * self->height);  // UV data starts after Y
+            copyParams.dstArray = cuArray;  // Same array, different plane
+            copyParams.WidthInBytes = self->width;  // Width in bytes for UV plane
+            copyParams.Height = self->height / 2;  // Half height for UV plane
 
             result = cuMemcpy2D(&copyParams);
             if (result != CUDA_SUCCESS) {
@@ -786,7 +798,8 @@ if (current != cuContext) {
                 return 0;
             }
             
-            self->frameReady = true;
+            std::cout << "Successfully copied frame to D3D11 texture" << std::endl;
+            self->setFrameReady(true);  // Mark frame as ready for display
         }
 
         cuvidUnmapVideoFrame(self->cuDecoder, dpSrcFrame);
@@ -958,7 +971,8 @@ while (true) {
 
     static std::vector<uint8_t> frameBuffer;
     static uint16_t currentFrameId = 0;
-    static size_t remainingBytes = 0;
+    static size_t receivedBytes = 0;
+    static size_t expectedBytes = 0;
     static uint16_t expectedPackets = 0;
     static bool frameInProgress = false;
 
@@ -976,9 +990,11 @@ while (true) {
                   << " (size: " << frameInfo.totalSize
                   << ", packets: " << frameInfo.totalPackets << ")" << std::endl;
 
-        frameBuffer.resize(frameInfo.totalSize);
+        frameBuffer.clear();
+        frameBuffer.reserve(frameInfo.totalSize);
         currentFrameId = packetHeader.frameId;
-        remainingBytes = frameInfo.totalSize;
+        receivedBytes = 0;
+        expectedBytes = frameInfo.totalSize;
         expectedPackets = frameInfo.totalPackets;
         frameInProgress = true;
 
@@ -991,17 +1007,20 @@ while (true) {
         continue;
     }
 
-    size_t offset = packetHeader.packetId * MAX_PACKET_PAYLOAD_SIZE;
-
-    if (offset + payloadBytes > frameBuffer.size()) {
-        std::cerr << "Payload would overflow frame buffer." << std::endl;
+    // Append payload data to frame buffer
+    if (receivedBytes + payloadBytes > expectedBytes) {
+        std::cerr << "Payload would exceed expected frame size." << std::endl;
         continue;
     }
 
-    std::copy(payload, payload + payloadBytes, frameBuffer.begin() + offset);
-    remainingBytes -= payloadBytes;
+    frameBuffer.insert(frameBuffer.end(), payload, payload + payloadBytes);
+    receivedBytes += payloadBytes;
 
-    if (remainingBytes == 0) {
+    std::cout << "Received packet " << packetHeader.packetId 
+              << " (" << payloadBytes << " bytes), total: " 
+              << receivedBytes << "/" << expectedBytes << std::endl;
+
+    if (receivedBytes >= expectedBytes) {
         std::cout << "Frame complete! Size: " << frameBuffer.size() << " bytes" << std::endl;
         
         // Check for H.264 start code
@@ -1279,52 +1298,108 @@ void CleanupD3D() {
 void RenderFrame(NvDecoder* pDecoder) {
     static int frameCount = 0;
     
+    // Validate decoder and D3D11 context
     if (!pDecoder) {
         std::cerr << "RenderFrame: Decoder is null" << std::endl;
         return;
     }
     
-    std::cout << "RenderFrame: Frame " << frameCount 
-              << " Ready: " << (pDecoder->isFrameReady() ? "Yes" : "No")
-              << " Texture: " << (pDecoder->getDisplayTexture() ? "Valid" : "Null")
-              << " Y_SRV: " << (pDecoder->textureSRV ? "Valid" : "Null")
-              << " UV_SRV: " << (pDecoder->UV_SRV ? "Valid" : "Null")
-              << std::endl;
-              
-    // Clear the back buffer
-    float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-    g_pImmediateContext->ClearRenderTargetView(g_pRenderTargetView, clearColor);
-    
-    // If we have a decoded frame, render it
-    if (pDecoder && pDecoder->getDisplayTexture() && pDecoder->isFrameReady()) {
-        std::cout << "Rendering frame " << frameCount++ << ", texture: " << pDecoder->getDisplayTexture() 
-                  << ", size: " << pDecoder->width << "x" << pDecoder->height << std::endl;
-
-        // Set up the viewport to match the back buffer
-        D3D11_VIEWPORT viewport = {};
-        viewport.Width = static_cast<float>(pDecoder->width);
-        viewport.Height = static_cast<float>(pDecoder->height);
-        viewport.MinDepth = 0.0f;
-        viewport.MaxDepth = 1.0f;
-        g_pImmediateContext->RSSetViewports(1, &viewport);
-
-        // Use existing shader resource view from decoder
-        if (pDecoder->isFrameReady()) {
-            // Set vertex buffer
-            UINT stride = sizeof(Vertex);
-            UINT offset = 0;
-            g_pImmediateContext->IASetVertexBuffers(0, 1, &g_pVertexBuffer, &stride, &offset);
-            g_pImmediateContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            
-            // Set shader resources for Y and UV planes
-            ID3D11ShaderResourceView* views[2] = { pDecoder->textureSRV, pDecoder->UV_SRV };
-            g_pImmediateContext->PSSetShaderResources(0, 2, views);
-            
-            // Draw the quad
-            g_pImmediateContext->Draw(4, 0);
-        }
+    if (!g_pImmediateContext || !g_pRenderTargetView) {
+        std::cerr << "RenderFrame: D3D11 not initialized" << std::endl;
+        return;
     }
 
-    // Present the frame
-    g_pSwapChain->Present(1, 0);
+    // Debug output for texture and SRV state
+    std::cout << "\n=== Frame " << frameCount << " Render State ===\n"
+              << "  Frame Ready: " << (pDecoder->isFrameReady() ? "Yes" : "No") << "\n"
+              << "  Display Texture: " << (pDecoder->getDisplayTexture() ? "Valid" : "Null") << "\n"
+              << "  Y Plane SRV: " << (pDecoder->textureSRV ? "Valid" : "Null") << "\n"
+              << "  UV Plane SRV: " << (pDecoder->UV_SRV ? "Valid" : "Null") << "\n"
+              << "  Dimensions: " << pDecoder->width << "x" << pDecoder->height << std::endl;
+              
+    // Clear render target
+    const float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    g_pImmediateContext->ClearRenderTargetView(g_pRenderTargetView, clearColor);
+    
+    // Validate we have everything needed for rendering
+    if (pDecoder && pDecoder->getDisplayTexture() && pDecoder->isFrameReady()) {
+        // Validate shader resource views
+        if (!pDecoder->textureSRV || !pDecoder->UV_SRV) {
+            std::cerr << "ERROR: Missing shader resource views for Y or UV plane" << std::endl;
+            return;
+        }
+
+        std::cout << "Rendering frame " << frameCount++ 
+                 << " with display texture " << pDecoder->getDisplayTexture() 
+                 << " (" << pDecoder->width << "x" << pDecoder->height << ")" << std::endl;
+
+        // Configure viewport to match window size while maintaining aspect ratio
+        RECT clientRect;
+        GetClientRect(GetActiveWindow(), &clientRect);
+        float windowWidth = static_cast<float>(clientRect.right - clientRect.left);
+        float windowHeight = static_cast<float>(clientRect.bottom - clientRect.top);
+        
+        // Calculate aspect ratio preserving viewport
+        float videoAspect = static_cast<float>(pDecoder->width) / pDecoder->height;
+        float windowAspect = windowWidth / windowHeight;
+        
+        D3D11_VIEWPORT viewport = {};
+        if (windowAspect > videoAspect) {
+            // Window is wider than video
+            viewport.Height = windowHeight;
+            viewport.Width = windowHeight * videoAspect;
+            viewport.TopLeftX = (windowWidth - viewport.Width) / 2;
+            viewport.TopLeftY = 0;
+        } else {
+            // Window is taller than video
+            viewport.Width = windowWidth;
+            viewport.Height = windowWidth / videoAspect;
+            viewport.TopLeftX = 0;
+            viewport.TopLeftY = (windowHeight - viewport.Height) / 2;
+        }
+        viewport.MinDepth = 0.0f;
+        viewport.MaxDepth = 1.0f;
+        
+        std::cout << "Setting viewport: " << viewport.Width << "x" << viewport.Height 
+                  << " at (" << viewport.TopLeftX << "," << viewport.TopLeftY << ")" << std::endl;
+        
+        g_pImmediateContext->RSSetViewports(1, &viewport);
+
+        // Set up D3D11 pipeline state
+        const UINT stride = sizeof(Vertex);
+        const UINT offset = 0;
+        
+        // Validate pipeline resources
+        if (!g_pInputLayout || !g_pVertexBuffer || !g_pVertexShader || !g_pPixelShader || !g_pSamplerState) {
+            std::cerr << "ERROR: Missing D3D11 pipeline resources" << std::endl;
+            return;
+        }
+        
+        // Set pipeline state
+        g_pImmediateContext->IASetInputLayout(g_pInputLayout);
+        g_pImmediateContext->IASetVertexBuffers(0, 1, &g_pVertexBuffer, &stride, &offset);
+        g_pImmediateContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        g_pImmediateContext->VSSetShader(g_pVertexShader, nullptr, 0);
+        g_pImmediateContext->PSSetShader(g_pPixelShader, nullptr, 0);
+        g_pImmediateContext->PSSetSamplers(0, 1, &g_pSamplerState);
+
+        // Bind Y and UV textures to pixel shader
+        ID3D11ShaderResourceView* const srvs[2] = { pDecoder->textureSRV, pDecoder->UV_SRV };
+        g_pImmediateContext->PSSetShaderResources(0, 2, srvs);
+        
+        // Draw the fullscreen quad
+        g_pImmediateContext->Draw(4, 0);
+        
+        // Debug output for successful render
+        std::cout << "Frame " << frameCount << " rendered successfully" << std::endl;
+    }
+
+    // Present the frame with vsync
+    if (g_pSwapChain) {
+        HRESULT hr = g_pSwapChain->Present(1, 0);
+        if (FAILED(hr)) {
+            std::cerr << "ERROR: Failed to present frame, HRESULT: 0x" 
+                      << std::hex << hr << std::dec << std::endl;
+        }
+    }
 }
